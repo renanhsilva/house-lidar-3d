@@ -29,6 +29,7 @@ struct QuickLookPreview: UIViewControllerRepresentable {
 
 struct Floorplan2DView: View {
     let blueprint: RoomBlueprint
+    var pose: CameraPose? = nil
 
     var body: some View {
         Canvas { context, size in
@@ -48,6 +49,12 @@ struct Floorplan2DView: View {
                 maxZ = max(maxZ, item.positionZ + half)
             }
 
+            if let p = pose?.position {
+                minX = min(minX, p[0])
+                maxX = max(maxX, p[0])
+                minZ = min(minZ, p[2])
+                maxZ = max(maxZ, p[2])
+            }
             let spanX = max(maxX - minX, 1.0)
             let spanZ = max(maxZ - minZ, 1.0)
             let padding: CGFloat = 24
@@ -81,6 +88,20 @@ struct Floorplan2DView: View {
             for window in blueprint.windows { drawBox(window, color: .cyan, fillOpacity: 0.75) }
             for opening in blueprint.openings { drawBox(opening, color: .green, fillOpacity: 0.85) }
             for obj in blueprint.objects { drawBox(obj, color: .indigo, fillOpacity: 0.55) }
+            if let pose {
+                context.translateBy(x: offsetX + CGFloat(pose.position[0] - minX) * scale,
+                                    y: offsetY + CGFloat(pose.position[2] - minZ) * scale)
+                context.fill(Path(ellipseIn: CGRect(x: -5, y: -5, width: 10, height: 10)), with: .color(.red))
+                if let angle = pose.headingDegrees {
+                    context.rotate(by: .degrees(Double(angle)))
+                    var arrow = Path()
+                    arrow.move(to: CGPoint(x: 0, y: -22))
+                    arrow.addLine(to: CGPoint(x: -7, y: -5))
+                    arrow.addLine(to: CGPoint(x: 7, y: -5))
+                    arrow.closeSubpath()
+                    context.fill(arrow, with: .color(.red))
+                }
+            }
         }
         .background(Color(red: 0.06, green: 0.09, blue: 0.16))
         .cornerRadius(14)
@@ -107,6 +128,8 @@ struct RoomDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                PackageButton(folder: store.folderURL(for: scan))
+                    .buttonStyle(.borderedProminent)
                 if FileManager.default.fileExists(atPath: store.meshURL(for: scan).path) {
                     Button {
                         showingMesh = true
@@ -130,42 +153,29 @@ struct RoomDetailView: View {
                     }
                     .buttonStyle(.bordered)
                 }
-                // Primary 3D & Export actions
-                VStack(spacing: 10) {
-                    Button {
-                        showing3DPreview = true
-                    } label: {
-                        Label("Abrir Modelo 3D / AR", systemImage: "cube.transparent.fill")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding()
-                            .background(Color.blue)
-                            .foregroundColor(.white)
-                            .cornerRadius(12)
-                    }
-
-                    HStack(spacing: 10) {
+                if FileManager.default.fileExists(atPath: store.usdzURL(for: scan).path) {
+                    HStack {
+                        Button("Abrir modelo 3D / AR") { showing3DPreview = true }
+                        Spacer()
                         ShareLink(item: store.usdzURL(for: scan)) {
-                            Label("Exportar .USDZ", systemImage: "square.and.arrow.up")
-                                .font(.subheadline.weight(.medium))
-                                .frame(maxWidth: .infinity)
+                            Label("USDZ", systemImage: "square.and.arrow.up")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.indigo)
-
-                        ShareLink(item: store.jsonURL(for: scan)) {
-                            Label("Exportar Planta .JSON", systemImage: "doc.text")
-                                .font(.subheadline.weight(.medium))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
                     }
+                    .buttonStyle(.bordered)
+                }
+                ShareLink(item: store.jsonURL(for: scan)) {
+                    Label("Exportar planta JSON", systemImage: "square.and.arrow.up")
                 }
 
                 // 2D Floorplan preview
                 if let bp = blueprint {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Planta Baixa 2D")
+                        if bp.structureMerged == false {
+                            Text("Trechos no mesmo mapa, com possível repetição de paredes na junção. Confira a planta antes de usar as medidas.")
+                                .font(.footnote)
+                                .foregroundColor(.orange)
+                        }
+                        Text("Planta baixa")
                             .font(.headline)
 
                         Floorplan2DView(blueprint: bp)
@@ -262,23 +272,16 @@ struct RoomDetailView: View {
                     } else {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 8) {
                             ForEach(photoURLs, id: \.self) { url in
-                                if let uiImage = UIImage(contentsOfFile: url.path) {
-                                    Image(uiImage: uiImage)
-                                        .resizable()
-                                        .scaledToFill()
-                                        .frame(height: 100)
-                                        .clipped()
-                                        .cornerRadius(8)
-                                        .onTapGesture {
-                                            selectedPhotoURL = url
-                                        }
+                                Button { selectedPhotoURL = url } label: {
+                                    PhotoThumbnail(url: url)
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                     }
                 }
 
-                Text("Dica: Todos os arquivos deste comodo (modelo3d.usdz, planta.json e pasta fotos/) tambem ficam acessiveis direto no app Arquivos do iPhone em 'No Meu iPhone > House LiDAR 3D > Scans'.")
+                Text("Arquivos → No Meu iPhone → House LiDAR 3D → Scans")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .padding(.top, 6)
@@ -303,11 +306,25 @@ struct RoomDetailView: View {
         )) {
             if let url = selectedPhotoURL, let img = UIImage(contentsOfFile: url.path) {
                 NavigationStack {
-                    Image(uiImage: img)
-                        .resizable()
-                        .scaledToFit()
-                        .padding()
-                        .toolbar {
+                    VStack(spacing: 8) {
+                        Image(uiImage: img).resizable().scaledToFit()
+                        if let bp = blueprint,
+                           let pose = bp.photos.first(where: { $0.fileName == url.lastPathComponent })?.pose {
+                            Floorplan2DView(blueprint: bp, pose: pose)
+                                .frame(height: 170)
+                            HStack {
+                                if let angle = pose.headingDegrees {
+                                    Text(String(format: "Direção %.1f°", angle))
+                                }
+                                Text(String(format: "Inclinação %.1f°", pose.elevationDegrees))
+                            }
+                            .font(.caption.monospacedDigit())
+                        }
+                    }
+                    .padding()
+                    .navigationTitle(url.lastPathComponent)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
                             ToolbarItem(placement: .navigationBarLeading) {
                                 ShareLink(item: url)
                             }

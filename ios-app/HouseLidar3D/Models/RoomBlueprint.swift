@@ -45,6 +45,36 @@ struct CapturedPhotoMeta: Codable, Identifiable {
     let fileName: String
     let capturedAt: String
     let cameraTransform: [Float]
+    var calibration: PhotoCalibration?
+    var section: Int?
+
+    var pose: CameraPose? { CameraPose(cameraTransform) }
+}
+
+struct PhotoCalibration: Codable {
+    let intrinsics: [Float]
+    let sensorWidth: Int
+    let sensorHeight: Int
+    let clockwiseRotationDegrees: Int
+    let tracking: String
+}
+
+struct CameraPose: Codable {
+    let position: [Float]
+    let forward: [Float]
+    let headingDegrees: Float?
+    let elevationDegrees: Float
+
+    init?(_ matrix: [Float]) {
+        guard matrix.count == 16 else { return nil }
+        position = Array(matrix[12...14])
+        let x = -matrix[8], y = -matrix[9], z = -matrix[10]
+        forward = [x, y, z]
+        let horizontal = hypot(x, z)
+        let angle = atan2(x, -z) * 180 / Float.pi
+        headingDegrees = horizontal < 0.001 ? nil : (angle < 0 ? angle + 360 : angle)
+        elevationDegrees = atan2(y, horizontal) * 180 / Float.pi
+    }
 }
 
 struct RoomBlueprint: Codable {
@@ -57,9 +87,11 @@ struct RoomBlueprint: Codable {
     let openings: [BlueprintElement]
     let objects: [BlueprintElement]
     let photos: [CapturedPhotoMeta]
+    var sectionCount: Int?
+    var structureMerged: Bool?
 
     static func from(
-        capturedRoom: CapturedRoom,
+        capturedRoom: HouseCapture,
         id: String,
         name: String,
         photos: [CapturedPhotoMeta]
@@ -74,7 +106,9 @@ struct RoomBlueprint: Codable {
             windows: capturedRoom.windows.map { mapSurface($0, type: "window") },
             openings: capturedRoom.openings.map { mapSurface($0, type: "opening") },
             objects: capturedRoom.objects.map { mapObject($0) },
-            photos: photos
+            photos: photos,
+            sectionCount: capturedRoom.rooms.count,
+            structureMerged: capturedRoom.merged
         )
     }
 
@@ -108,10 +142,26 @@ struct RoomBlueprint: Codable {
     }
 }
 
+final class PhotoBuffer {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+
+    func store(_ jpeg: Data) throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(UUID().uuidString + ".jpg")
+        try jpeg.write(to: url, options: .atomic)
+        return url
+    }
+
+    deinit { try? FileManager.default.removeItem(at: directory) }
+}
+
 struct CapturedPhotoDraft {
-    let jpegData: Data
+    let buffer: PhotoBuffer
+    let fileURL: URL
     let cameraTransform: [Float]
     let capturedAt: Date
+    let calibration: PhotoCalibration
+    let section: Int
 }
 
 struct SavedScan: Identifiable, Codable, Hashable {
@@ -175,7 +225,7 @@ final class ScanStore: ObservableObject {
         guard let files = try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
             return []
         }
-        return files.filter { $0.pathExtension.lowercased() == "jpg" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return files.filter { $0.pathExtension.lowercased() == "jpg" }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
     }
 
     func loadBlueprint(for scan: SavedScan) -> RoomBlueprint? {
@@ -183,10 +233,10 @@ final class ScanStore: ObservableObject {
         return try? JSONDecoder().decode(RoomBlueprint.self, from: data)
     }
 
-    func save(capturedRoom: CapturedRoom, name: String, photos: [CapturedPhotoDraft], mesh: LidarMesh?) async throws {
+    func save(capturedRoom: HouseCapture, name: String, photos: [CapturedPhotoDraft], mesh: LidarMesh?) async throws {
         let id = UUID().uuidString
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "Comodo \(scans.count + 1)"
+            ? "Casa \(scans.count + 1)"
             : name.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let scan = SavedScan(
@@ -212,20 +262,30 @@ final class ScanStore: ObservableObject {
         }.value
 
         // 1. Export USDZ (native Apple 3D model)
-        try capturedRoom.export(to: usdzURL(for: scan), exportOptions: .parametric)
+        try capturedRoom.export(usdzURL(for: scan))
+        try JSONEncoder().encode(capturedRoom.rooms).write(
+            to: scanDir.appendingPathComponent("roomplan.json"), options: .atomic
+        )
 
         // 2. Save captured photos (colors, textures, small objects context)
         let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         var photoMetas: [CapturedPhotoMeta] = []
         for (idx, draft) in photos.enumerated() {
-            let fileName = String(format: "foto_%03d.jpg", idx + 1)
+            let fileName = String(format: "foto_%06d.jpg", idx + 1)
             let dest = photosDir.appendingPathComponent(fileName)
-            try draft.jpegData.write(to: dest, options: .atomic)
+            do {
+                try fileManager.linkItem(at: draft.fileURL, to: dest)
+            } catch {
+                try fileManager.copyItem(at: draft.fileURL, to: dest)
+            }
             photoMetas.append(CapturedPhotoMeta(
                 id: UUID().uuidString,
                 fileName: fileName,
                 capturedAt: isoFormatter.string(from: draft.capturedAt),
-                cameraTransform: draft.cameraTransform
+                cameraTransform: draft.cameraTransform,
+                calibration: draft.calibration,
+                section: draft.section
             ))
         }
 

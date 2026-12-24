@@ -10,9 +10,77 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
     var hasStopped = false
     private let ciContext = CIContext()
     private var lastHandledTrigger = 0
+    private let photoBuffer = PhotoBuffer()
+    private var depthFrames = 0
+    private var rooms: [CapturedRoom] = []
+    private var latest: CapturedRoom?
+    private var crossing = DoorCrossing()
+    private var switching = false
+    private var previousMarker = 0
+    private weak var timer: Timer?
+
+    func captureSession(_ session: RoomCaptureSession, didUpdate room: CapturedRoom) {
+        DispatchQueue.main.async {
+            if !self.switching && !self.hasStopped { self.latest = room }
+        }
+    }
+
+    func observeDoors() {
+        guard #available(iOS 17.0, *) else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: true) { [weak self] timer in
+            guard let self, let view = self.captureView, !self.hasStopped else {
+                timer.invalidate()
+                return
+            }
+            guard !self.switching, let room = self.latest,
+                  let frame = view.captureSession.arSession.currentFrame,
+                  case .normal = frame.camera.trackingState else { return }
+            if self.crossing.crossed(room: room, camera: frame.camera.transform.columns.3) {
+                self.advance(view)
+            }
+        }
+    }
+
+    func markSection(_ marker: Int, in view: RoomCaptureView) {
+        guard previousMarker != marker else { return }
+        previousMarker = marker
+        advance(view)
+    }
+
+    private func advance(_ view: RoomCaptureView) {
+        guard #available(iOS 17.0, *), !switching, !hasStopped else { return }
+        switching = true
+        DispatchQueue.main.async { self.parent.onSection(self.rooms.count + 1, true) }
+        view.captureSession.stop(pauseARSession: false)
+    }
+
+    @MainActor private func resume(_ data: CapturedRoomData, error: Error?) async {
+        var part = latest
+        if error == nil,
+           let processed = try? await RoomBuilder(options: [.beautifyObjects]).capturedRoom(from: data),
+           !processed.walls.isEmpty { part = processed }
+        guard let view = captureView, !hasStopped else { return }
+        if let part, !part.walls.isEmpty {
+            rooms.append(part)
+        } else {
+            parent.onError("Trecho sem paredes suficientes. Volte alguns passos para cobrir a passagem.")
+        }
+        latest = nil
+        crossing = DoorCrossing()
+        switching = false
+        view.captureSession.run(configuration: RoomCaptureSession.Configuration())
+        parent.onSection(rooms.count + 1, false)
+    }
+
+    func dismantle() {
+        timer?.invalidate()
+        if !hasStopped { captureView?.captureSession.arSession.pause() }
+        hasStopped = true
+    }
     private var samples: [ColorSample] = []
 
     func finish(_ view: RoomCaptureView) {
+        guard !switching else { return }
         hasStopped = true
         let anchors = view.captureSession.arSession.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
         let mesh = LidarMesh(anchors: anchors, samples: samples)
@@ -39,7 +107,7 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
     }
 
     private func snapCurrentARFrame() {
-        guard samples.count < 40, let frame = captureView?.captureSession.arSession.currentFrame else { return }
+        guard let frame = captureView?.captureSession.arSession.currentFrame else { return }
         let pixelBuffer = frame.capturedImage
         let transform = RoomBlueprint.flattenMatrix(frame.camera.transform)
 
@@ -47,15 +115,46 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
         let extent = ciImage.extent
         guard let cgImage = ciContext.createCGImage(ciImage, from: extent) else { return }
 
-        // ARKit camera buffer is landscape-right; rotate to portrait for natural viewing
-        let uiImage = UIImage(cgImage: cgImage, scale: 1.0, orientation: .right)
-        guard let jpegData = uiImage.jpegData(compressionQuality: 0.78) else { return }
+        let orientation: UIImage.Orientation
+        let rotation: Int
+        switch captureView?.window?.windowScene?.interfaceOrientation {
+        case .landscapeLeft: orientation = .down; rotation = 180
+        case .landscapeRight: orientation = .up; rotation = 0
+        case .portraitUpsideDown: orientation = .left; rotation = 270
+        default: orientation = .right; rotation = 90
+        }
+        let photo = UIImage(cgImage: cgImage, scale: 1, orientation: orientation)
+        guard let jpeg = photo.jpegData(compressionQuality: 0.85) else { return }
+        let fileURL: URL
+        do {
+            fileURL = try photoBuffer.store(jpeg)
+        } catch {
+            DispatchQueue.main.async {
+                self.parent.onPhotoError("Falha ao gravar foto. Confira o espaço livre e tente novamente.")
+            }
+            return
+        }
 
-        if let sample = ColorSample(frame: frame) { samples.append(sample) }
+        // Reservoir sampling bounds only the color cache used for the mesh.
+        if let sample = ColorSample(frame: frame) {
+            depthFrames += 1
+            if samples.count < 64 {
+                samples.append(sample)
+            } else {
+                let slot = Int.random(in: 0..<depthFrames)
+                if slot < samples.count { samples[slot] = sample }
+            }
+        }
+        let k = frame.camera.intrinsics
+        let calibration = PhotoCalibration(
+            intrinsics: [k[0].x, k[0].y, k[0].z, k[1].x, k[1].y, k[1].z, k[2].x, k[2].y, k[2].z],
+            sensorWidth: cgImage.width, sensorHeight: cgImage.height,
+            clockwiseRotationDegrees: rotation, tracking: String(describing: frame.camera.trackingState)
+        )
         let draft = CapturedPhotoDraft(
-            jpegData: jpegData,
-            cameraTransform: transform,
-            capturedAt: Date()
+            buffer: photoBuffer, fileURL: fileURL, cameraTransform: transform,
+            capturedAt: Date().addingTimeInterval(frame.timestamp - ProcessInfo.processInfo.systemUptime),
+            calibration: calibration, section: rooms.count + 1
         )
         DispatchQueue.main.async {
             self.parent.onPhotoCaptured(draft)
@@ -63,22 +162,31 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
     }
 
     func captureView(shouldPresent roomDataForProcessing: CapturedRoomData, error: Error?) -> Bool {
-        if let error = error {
-            DispatchQueue.main.async {
-                self.parent.onError(error.localizedDescription)
-            }
+        if switching {
+            Task { @MainActor in await self.resume(roomDataForProcessing, error: error) }
+            return false
+        }
+        if let error {
+            Task { @MainActor in await self.complete(self.latest, error: error) }
             return false
         }
         return true
     }
 
     func captureView(didPresent processedResult: CapturedRoom, error: Error?) {
-        DispatchQueue.main.async {
-            if let error = error {
-                self.parent.onError(error.localizedDescription)
-            } else {
-                self.parent.onFinished(processedResult)
-            }
+        Task { @MainActor in await self.complete(processedResult, error: error) }
+    }
+
+    @MainActor private func complete(_ last: CapturedRoom?, error: Error?) async {
+        if let last, !last.walls.isEmpty { rooms.append(last) }
+        guard !rooms.isEmpty else {
+            parent.onError(error?.localizedDescription ?? "Não encontrei paredes. Inicie outra captura.")
+            return
+        }
+        let result = await HouseCapture.assemble(rooms)
+        parent.onFinished(result)
+        if error != nil || last?.walls.isEmpty != false {
+            parent.onError("Confira o último trecho. O RoomPlan não conseguiu processá-lo por completo.")
         }
     }
 }
@@ -86,9 +194,12 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
 struct RoomCaptureRepresentable: UIViewRepresentable {
     @Binding var isScanning: Bool
     @Binding var photoTrigger: Int
+    let marker: Int
+    var onSection: (Int, Bool) -> Void
     var onMesh: (LidarMesh) -> Void
+    var onPhotoError: (String) -> Void
     var onPhotoCaptured: (CapturedPhotoDraft) -> Void
-    var onFinished: (CapturedRoom) -> Void
+    var onFinished: (HouseCapture) -> Void
     var onError: (String) -> Void
 
     func makeCoordinator() -> RoomCaptureCoordinator {
@@ -116,10 +227,16 @@ struct RoomCaptureRepresentable: UIViewRepresentable {
 
         let config = RoomCaptureSession.Configuration()
         view.captureSession.run(configuration: config)
+        context.coordinator.observeDoors()
         return view
     }
 
+    static func dismantleUIView(_ view: RoomCaptureView, coordinator: RoomCaptureCoordinator) {
+        coordinator.dismantle()
+    }
+
     func updateUIView(_ uiView: RoomCaptureView, context: Context) {
+        context.coordinator.markSection(marker, in: uiView)
         context.coordinator.handlePhotoTrigger(photoTrigger)
 
         if !isScanning && !context.coordinator.hasStopped {
@@ -134,16 +251,19 @@ struct RoomScannerSheet: View {
     @State private var isProcessing = false
     @State private var mesh: LidarMesh?
     @State private var saving = false
-    @State private var capturedRoom: CapturedRoom?
+    @State private var capturedRoom: HouseCapture?
+    @State private var marker = 0
+    @State private var section = 1
+    @State private var switching = false
     @State private var capturedPhotos: [CapturedPhotoDraft] = []
     @State private var autoPhotoEnabled = true
     @State private var photoTrigger = 0
     @State private var roomName = ""
     @State private var errorMessage: String?
 
-    private let autoPhotoTimer = Timer.publish(every: 1.8, on: .main, in: .common).autoconnect()
+    private let autoPhotoTimer = Timer.publish(every: 1.2, on: .main, in: .common).autoconnect()
 
-    var onSave: (CapturedRoom, String, [CapturedPhotoDraft], LidarMesh?) async throws -> Void
+    var onSave: (HouseCapture, String, [CapturedPhotoDraft], LidarMesh?) async throws -> Void
 
     var body: some View {
         NavigationStack {
@@ -151,12 +271,19 @@ struct RoomScannerSheet: View {
                 RoomCaptureRepresentable(
                     isScanning: $isScanning,
                     photoTrigger: $photoTrigger,
+                    marker: marker,
+                    onSection: { number, changing in
+                        section = number
+                        switching = changing
+                    },
                     onMesh: { mesh = $0 },
+                    onPhotoError: { message in
+                        autoPhotoEnabled = false
+                        errorMessage = message
+                    },
                     onPhotoCaptured: { draft in
-                        // Cap at 40 photos per room to keep storage lightweight
-                        if capturedPhotos.count < 40 {
-                            capturedPhotos.append(draft)
-                        }
+                        capturedPhotos.append(draft)
+                        errorMessage = nil
                     },
                     onFinished: { room in
                         self.capturedRoom = room
@@ -169,7 +296,7 @@ struct RoomScannerSheet: View {
                 )
                 .ignoresSafeArea()
                 .onReceive(autoPhotoTimer) { _ in
-                    if isScanning && autoPhotoEnabled && !isProcessing && capturedPhotos.count < 40 {
+                    if isScanning && autoPhotoEnabled && !isProcessing && !switching {
                         photoTrigger += 1
                     }
                 }
@@ -222,7 +349,7 @@ struct RoomScannerSheet: View {
                         HStack(spacing: 12) {
                             ProgressView()
                                 .tint(.white)
-                            Text(saving ? "Salvando malha e planta…" : "Processando cômodo…")
+                            Text(saving ? "Salvando malha e planta…" : "Processando a casa…")
                                 .foregroundColor(.white)
                                 .fontWeight(.semibold)
                         }
@@ -239,7 +366,7 @@ struct RoomScannerSheet: View {
                                 .font(.subheadline)
                                 .foregroundColor(.white.opacity(0.85))
 
-                            TextField("Nome do comodo (ex: Sala, Quarto, Cozinha)", text: $roomName)
+                            TextField("Nome da planta (ex.: Casa, térreo)", text: $roomName)
                                 .textFieldStyle(.roundedBorder)
                                 .padding(.horizontal)
 
@@ -256,7 +383,7 @@ struct RoomScannerSheet: View {
                                     }
                                 }
                             } label: {
-                                Label("Salvar Comodo 3D", systemImage: "checkmark.circle.fill")
+                                Label("Salvar planta da casa", systemImage: "checkmark.circle.fill")
                                     .font(.headline)
                                     .frame(maxWidth: .infinity)
                                     .padding()
@@ -272,7 +399,18 @@ struct RoomScannerSheet: View {
                         .padding()
                     } else {
                         VStack(spacing: 10) {
-                            Text("Passe devagar pelas paredes, piso, teto e móveis")
+                            if #available(iOS 17.0, *) {
+                                Button {
+                                    marker += 1
+                                } label: {
+                                    Text(switching ? "Unindo trecho… aguarde" : "Trecho \(section)  ·  Marcar passagem")
+                                        .font(.subheadline.bold())
+                                        .padding(10)
+                                        .background(.black.opacity(0.7), in: Capsule())
+                                        .foregroundColor(.white)
+                                }
+                            }
+                            Text("Atravesse as portas devagar. Marque se o trecho não mudar.")
                                 .font(.caption)
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 14)
@@ -293,13 +431,12 @@ struct RoomScannerSheet: View {
                                         .cornerRadius(30)
                                 }
 
-                                .disabled(capturedPhotos.count >= 40)
 
                                 Button {
                                     isProcessing = true
                                     isScanning = false
                                 } label: {
-                                    Label("Finalizar Scan", systemImage: "stop.circle.fill")
+                                    Label("Finalizar casa", systemImage: "stop.circle.fill")
                                         .font(.headline)
                                         .padding(.horizontal, 24)
                                         .padding(.vertical, 14)
@@ -309,6 +446,7 @@ struct RoomScannerSheet: View {
                                 }
                             }
                         }
+                        .disabled(switching || !isScanning)
                         .padding(.bottom, 30)
                     }
                 }
@@ -316,7 +454,6 @@ struct RoomScannerSheet: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("Cancelar") {
-                        isScanning = false
                         dismiss()
                     }
                     .foregroundColor(.white)

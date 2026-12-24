@@ -31,7 +31,7 @@ struct MeshPreview: View {
     }
 
     // Only the binary layout written by LidarMesh.export is supported here.
-    private static func read(_ url: URL) -> SCNScene? {
+    nonisolated private static func read(_ url: URL) -> SCNScene? {
         guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe),
               let header = bytes.prefix(2048).range(of: Data("end_header\n".utf8)),
               let text = String(data: bytes.prefix(header.upperBound), encoding: .ascii) else { return nil }
