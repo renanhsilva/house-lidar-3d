@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>House LiDAR 3D — Visualizador da Casa</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131a2e;
+      --panel-border: #222d4a;
+      --text: #e6ecf8;
+      --muted: #8ea0c2;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --green: #10b981;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      overflow: hidden;
+      display: flex;
+    }
+    aside {
+      width: 330px;
+      background: var(--panel);
+      border-right: 1px solid var(--panel-border);
+      display: flex;
+      flex-direction: column;
+      padding: 16px;
+      gap: 14px;
+      overflow-y: auto;
+      z-index: 2;
+    }
+    h1 { font-size: 18px; display: flex; align-items: center; gap: 8px; }
+    .subtitle { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .card {
+      background: rgba(255,255,255,0.03);
+      border: 1px solid var(--panel-border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .card h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .ip-box {
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      background: #080d1a;
+      border: 1px solid #1e2942;
+      padding: 8px;
+      border-radius: 6px;
+      color: #60a5fa;
+      word-break: break-all;
+    }
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      background: #1d2842;
+      color: var(--text);
+      border: 1px solid #2b3a5e;
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: 0.15s;
+    }
+    button:hover { background: #263556; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover { background: var(--accent-hover); }
+    button.green { background: var(--green); border-color: var(--green); color: #052e1e; }
+    button.danger { background: transparent; border-color: rgba(239,68,68,0.4); color: #fca5a5; }
+    button.danger:hover { background: rgba(239,68,68,0.15); }
+    .scan-list { display: flex; flex-direction: column; gap: 8px; }
+    .scan-item {
+      background: #0f1629;
+      border: 1px solid var(--panel-border);
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .scan-item.active { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(59,130,246,0.3); }
+    .scan-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .scan-name { font-weight: 600; font-size: 13px; }
+    .scan-meta { font-size: 11px; color: var(--muted); }
+    .sliders { display: grid; grid-template-columns: 1fr; gap: 6px; font-size: 11px; color: var(--muted); }
+    .sliders label { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .sliders input[type="range"] { flex: 1; accent-color: var(--accent); }
+    .toggles { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; font-size: 12px; }
+    .toggles label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    main { flex: 1; position: relative; }
+    #viewport { width: 100%; height: 100%; display: block; }
+    .hud {
+      position: absolute;
+      bottom: 16px;
+      left: 16px;
+      background: rgba(11, 16, 32, 0.8);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--panel-border);
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      pointer-events: none;
+    }
+    .toast {
+      position: absolute;
+      top: 16px;
+      right: 16px;
+      background: #10b981;
+      color: #042419;
+      font-weight: 600;
+      font-size: 13px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      opacity: 0;
+      transform: translateY(-8px);
+      transition: 0.25s;
+      pointer-events: none;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <aside>
+    <div>
+      <h1>House LiDAR 3D</h1>
+      <div class="subtitle">Visualizador 3D local para escaneamentos do iPhone</div>
+    </div>
+
+    <div class="card">
+      <h2>Conexao do iPhone</h2>
+      <div class="ip-box" id="serverIpBox">Detectando IP local...</div>
+      <div class="btn-row">
+        <button id="btnRefresh">Atualizar Scans</button>
+        <button id="btnDemo" class="primary">Carregar Demo</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Camera e Exportacao</h2>
+      <div class="btn-row">
+        <button id="btnOrbit">3D Perspectiva</button>
+        <button id="btnTopDown">Planta Baixa</button>
+        <button id="btnExportGLB" class="green">Exportar .GLB</button>
+      </div>
+      <div class="toggles">
+        <label><input type="checkbox" id="chkWalls" checked /> Paredes</label>
+        <label><input type="checkbox" id="chkObjects" checked /> Moveis</label>
+        <label><input type="checkbox" id="chkDoors" checked /> Portas/Janelas</label>
+        <label><input type="checkbox" id="chkXray" /> Modo Raio-X</label>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Importar Arquivo Local</h2>
+      <input type="file" id="fileInput" accept=".json" style="font-size:12px;color:var(--muted);" />
+    </div>
+
+    <div class="card" style="flex:1;">
+      <h2>Comodos (<span id="scanCount">0</span>)</h2>
+      <div class="scan-list" id="scanList">
+        <div class="scan-meta">Nenhum comodo carregado ainda. Escaneie no iPhone ou clique em "Carregar Demo".</div>
+      </div>
+    </div>
+  </aside>
+
+  <main>
+    <div id="viewport"></div>
+    <div class="hud" id="hud">Arraste para girar • Scroll para zoom • Botao direito para mover</div>
+    <div class="toast" id="toast"></div>
+  </main>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { GLTFExporter } from "three/addons/exporters/GLTFExporter.js";
+
+    const viewport = document.getElementById("viewport");
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b1020);
+
+    const camera = new THREE.PerspectiveCamera(55, viewport.clientWidth / viewport.clientHeight, 0.05, 200);
+    camera.position.set(6, 6, 7);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(viewport.clientWidth, viewport.clientHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    viewport.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.target.set(0, 1, 0);
+
+    // Lighting
+    scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+    const dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
+    dirLight.position.set(8, 14, 10);
+    dirLight.castShadow = true;
+    scene.add(dirLight);
+
+    const grid = new THREE.GridHelper(30, 30, 0x2a3b66, 0x17213d);
+    scene.add(grid);
+
+    const houseRoot = new THREE.Group();
+    houseRoot.name = "House3D";
+    scene.add(houseRoot);
+
+    const loadedRooms = new Map(); // id -> { group, meta, blueprint, offset: {x, z, rotY}, visible }
+
+    const materials = {
+      wall: new THREE.MeshStandardMaterial({ color: 0xdbe5f5, roughness: 0.75, transparent: true, opacity: 0.95 }),
+      door: new THREE.MeshStandardMaterial({ color: 0xb45309, roughness: 0.6 }),
+      window: new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.2, transparent: true, opacity: 0.55 }),
+      opening: new THREE.MeshStandardMaterial({ color: 0x64748b, wireframe: true }),
+      object: new THREE.MeshStandardMaterial({ color: 0x6366f1, roughness: 0.55 }),
+      floor: new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.9, side: THREE.DoubleSide }),
+    };
+
+    function showToast(msg) {
+      const t = document.getElementById("toast");
+      t.textContent = msg;
+      t.classList.add("show");
+      setTimeout(() => t.classList.remove("show"), 2600);
+    }
+
+    function buildRoomGroup(blueprint) {
+      const roomGroup = new THREE.Group();
+      roomGroup.name = blueprint.name || blueprint.id;
+
+      const addElements = (items, kind) => {
+        if (!Array.isArray(items)) return;
+        for (const item of items) {
+          const [w, h, d] = item.dimensions || [1, 1, 0.1];
+          const geom = new THREE.BoxGeometry(Math.max(w, 0.05), Math.max(h, 0.05), Math.max(d, 0.05));
+          const mesh = new THREE.Mesh(geom, materials[kind] || materials.object);
+          mesh.userData.kind = kind;
+          mesh.userData.category = item.category;
+
+          if (Array.isArray(item.transform) && item.transform.length === 16) {
+            const mat = new THREE.Matrix4().fromArray(item.transform);
+            mesh.applyMatrix4(mat);
+          }
+
+          // Subtle edge lines for architectural clarity
+          const edges = new THREE.EdgesGeometry(geom);
+          const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: 0x0f172a, transparent: true, opacity: 0.35 }));
+          mesh.add(line);
+
+          roomGroup.add(mesh);
+        }
+      };
+
+      addElements(blueprint.walls, "wall");
+      addElements(blueprint.doors, "door");
+      addElements(blueprint.windows, "window");
+      addElements(blueprint.openings, "opening");
+      addElements(blueprint.objects, "object");
+
+      // Compute bounding box to lift room so floor sits at y = 0
+      const box = new THREE.Box3().setFromObject(roomGroup);
+      if (!box.isEmpty()) {
+        const minY = box.min.y;
+        roomGroup.children.forEach((c) => { c.position.y -= minY; });
+
+        // Add subtle floor plane under room
+        const size = new THREE.Vector3();
+        const center = new THREE.Vector3();
+        box.getSize(size);
+        box.getCenter(center);
+        const floorGeom = new THREE.PlaneGeometry(size.x, size.z);
+        const floorMesh = new THREE.Mesh(floorGeom, materials.floor);
+        floorMesh.rotation.x = -Math.PI / 2;
+        floorMesh.position.set(center.x, 0.005, center.z);
+        floorMesh.userData.kind = "floor";
+        roomGroup.add(floorMesh);
+      }
+
+      return roomGroup;
+    }
+
+    function applyVisibilityFilters() {
+      const showWalls = document.getElementById("chkWalls").checked;
+      const showObjects = document.getElementById("chkObjects").checked;
+      const showDoors = document.getElementById("chkDoors").checked;
+      const xray = document.getElementById("chkXray").checked;
+
+      materials.wall.opacity = xray ? 0.25 : 0.95;
+
+      for (const room of loadedRooms.values()) {
+        room.group.visible = room.visible;
+        room.group.traverse((child) => {
+          if (!child.isMesh) return;
+          const k = child.userData.kind;
+          if (k === "wall") child.visible = showWalls;
+          if (k === "object") child.visible = showObjects;
+          if (k === "door" || k === "window" || k === "opening") child.visible = showDoors;
+        });
+      }
+    }
+
+    function addOrUpdateRoom(id, meta, blueprint) {
+      if (loadedRooms.has(id)) {
+        houseRoot.remove(loadedRooms.get(id).group);
+      }
+      const group = buildRoomGroup(blueprint);
+      const existingOffset = loadedRooms.get(id)?.offset || { x: 0, z: 0, rotY: 0 };
+      group.position.set(existingOffset.x, 0, existingOffset.z);
+      group.rotation.y = THREE.MathUtils.degToRad(existingOffset.rotY);
+
+      houseRoot.add(group);
+      loadedRooms.set(id, { group, meta, blueprint, offset: existingOffset, visible: true });
+      applyVisibilityFilters();
+      renderScanList();
+    }
+
+    function renderScanList() {
+      const listEl = document.getElementById("scanList");
+      document.getElementById("scanCount").textContent = loadedRooms.size;
+      if (loadedRooms.size === 0) {
+        listEl.innerHTML = `<div class="scan-meta">Nenhum comodo carregado ainda. Escaneie no iPhone ou clique em "Carregar Demo".</div>`;
+        return;
+      }
+
+      listEl.innerHTML = "";
+      for (const [id, room] of loadedRooms.entries()) {
+        const div = document.createElement("div");
+        div.className = "scan-item";
+        div.innerHTML = `
+          <div class="scan-head">
+            <div>
+              <div class="scan-name">${room.meta.name}</div>
+              <div class="scan-meta">${room.blueprint.walls?.length || 0} paredes • ${room.blueprint.objects?.length || 0} moveis</div>
+            </div>
+            <input type="checkbox" ${room.visible ? "checked" : ""} title="Mostrar/Ocultar" />
+          </div>
+          <div class="sliders">
+            <label>X: <input type="range" min="-15" max="15" step="0.1" value="${room.offset.x}" data-axis="x" /> <span>${room.offset.x}m</span></label>
+            <label>Z: <input type="range" min="-15" max="15" step="0.1" value="${room.offset.z}" data-axis="z" /> <span>${room.offset.z}m</span></label>
+            <label>Girar: <input type="range" min="-180" max="180" step="1" value="${room.offset.rotY}" data-axis="rotY" /> <span>${room.offset.rotY}°</span></label>
+          </div>
+          <div class="btn-row">
+            ${room.meta.hasUsdz ? `<a href="/api/scans/${id}/usdz" style="text-decoration:none;"><button>Baixar .USDZ</button></a>` : ""}
+            <button class="danger" data-del="${id}">Remover</button>
+          </div>
+        `;
+
+        div.querySelector('input[type="checkbox"]').addEventListener("change", (e) => {
+          room.visible = e.target.checked;
+          applyVisibilityFilters();
+        });
+
+        div.querySelectorAll('input[type="range"]').forEach((slider) => {
+          slider.addEventListener("input", (e) => {
+            const axis = e.target.dataset.axis;
+            const val = Number(e.target.value);
+            room.offset[axis] = val;
+            e.target.nextElementSibling.textContent = axis === "rotY" ? `${val}°` : `${val}m`;
+            room.group.position.set(room.offset.x, 0, room.offset.z);
+            room.group.rotation.y = THREE.MathUtils.degToRad(room.offset.rotY);
+          });
+        });
+
+        div.querySelector("[data-del]").addEventListener("click", async () => {
+          if (!id.startsWith("demo-")) {
+            await fetch(`/api/scans/${id}`, { method: "DELETE" });
+          }
+          houseRoot.remove(room.group);
+          loadedRooms.delete(id);
+          renderScanList();
+        });
+
+        listEl.appendChild(div);
+      }
+    }
+
+    async function fetchServerInfo() {
+      try {
+        const res = await fetch("/api/health");
+        const data = await res.json();
+        const box = document.getElementById("serverIpBox");
+        if (data.ips && data.ips.length > 0) {
+          box.innerHTML = data.ips.map((i) => `http://${i.address}:${data.port}`).join("<br/>");
+        } else {
+          box.textContent = window.location.origin;
+        }
+      } catch {
+        document.getElementById("serverIpBox").textContent = "Servidor offline";
+      }
+    }
+
+    async function fetchScans() {
+      try {
+        const res = await fetch("/api/scans");
+        const list = await res.json();
+        for (const item of list) {
+          if (loadedRooms.has(item.id) || !item.hasBlueprint) continue;
+          const bpRes = await fetch(`/api/scans/${item.id}/blueprint`);
+          if (bpRes.ok) {
+            const bp = await bpRes.json();
+            addOrUpdateRoom(item.id, item, bp);
+            showToast(`Novo comodo: ${item.name}`);
+          }
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    // Helper to build a 4x4 column-major transform matrix
+    function makeTransform(x, y, z, rotYDeg = 0) {
+      const m = new THREE.Matrix4();
+      m.makeRotationY(THREE.MathUtils.degToRad(rotYDeg));
+      m.setPosition(x, y, z);
+      return Array.from(m.elements);
+    }
+
+    function loadDemoRoom() {
+      const demo = {
+        id: "demo-sala",
+        name: "Sala (Demonstracao)",
+        walls: [
+          { id: "w1", type: "wall", category: "wall", dimensions: [5.0, 2.7, 0.12], transform: makeTransform(0, 1.35, -2.0, 0) },
+          { id: "w2", type: "wall", category: "wall", dimensions: [5.0, 2.7, 0.12], transform: makeTransform(0, 1.35, 2.0, 0) },
+          { id: "w3", type: "wall", category: "wall", dimensions: [4.0, 2.7, 0.12], transform: makeTransform(-2.5, 1.35, 0, 90) },
+          { id: "w4", type: "wall", category: "wall", dimensions: [4.0, 2.7, 0.12], transform: makeTransform(2.5, 1.35, 0, 90) },
+        ],
+        doors: [
+          { id: "d1", type: "door", category: "door", dimensions: [0.9, 2.1, 0.16], transform: makeTransform(-1.2, 1.05, 2.0, 0) },
+        ],
+        windows: [
+          { id: "win1", type: "window", category: "window", dimensions: [1.8, 1.2, 0.16], transform: makeTransform(0.5, 1.5, -2.0, 0) },
+        ],
+        openings: [],
+        objects: [
+          { id: "o1", type: "object", category: "sofa", dimensions: [2.2, 0.85, 0.9], transform: makeTransform(0, 0.425, -1.2, 0) },
+          { id: "o2", type: "object", category: "table", dimensions: [1.1, 0.45, 0.6], transform: makeTransform(0, 0.225, 0.1, 0) },
+          { id: "o3", type: "object", category: "television", dimensions: [1.4, 0.85, 0.15], transform: makeTransform(1.4, 1.1, 1.85, 0) },
+        ],
+      };
+      addOrUpdateRoom(demo.id, { id: demo.id, name: demo.name, hasUsdz: false }, demo);
+      showToast("Comodo de demonstracao carregado!");
+    }
+
+    // Controls & events
+    document.getElementById("btnRefresh").addEventListener("click", fetchScans);
+    document.getElementById("btnDemo").addEventListener("click", loadDemoRoom);
+    document.getElementById("btnOrbit").addEventListener("click", () => {
+      camera.position.set(6, 6, 7);
+      controls.target.set(0, 1, 0);
+      controls.update();
+    });
+    document.getElementById("btnTopDown").addEventListener("click", () => {
+      camera.position.set(0, 14, 0.01);
+      controls.target.set(0, 0, 0);
+      controls.update();
+    });
+    ["chkWalls", "chkObjects", "chkDoors", "chkXray"].forEach((id) => {
+      document.getElementById(id).addEventListener("change", applyVisibilityFilters);
+    });
+
+    document.getElementById("fileInput").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      const bp = JSON.parse(text);
+      const id = bp.id || `local-${Date.now()}`;
+      addOrUpdateRoom(id, { id, name: bp.name || file.name, hasUsdz: false }, bp);
+      showToast(`Importado: ${bp.name || file.name}`);
+    });
+
+    document.getElementById("btnExportGLB").addEventListener("click", () => {
+      if (loadedRooms.size === 0) return showToast("Carregue um comodo primeiro!");
+      const exporter = new GLTFExporter();
+      exporter.parse(
+        houseRoot,
+        (result) => {
+          const blob = new Blob([result], { type: "model/gltf-binary" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "minha-casa-3d.glb";
+          a.click();
+          URL.revokeObjectURL(url);
+          showToast("Exportado: minha-casa-3d.glb");
+        },
+        (err) => console.error(err),
+        { binary: true }
+      );
+    });
+
+    window.addEventListener("resize", () => {
+      camera.aspect = viewport.clientWidth / viewport.clientHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(viewport.clientWidth, viewport.clientHeight);
+    });
+
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    fetchServerInfo();
+    fetchScans();
+    setInterval(fetchScans, 5000);
+  </script>
+</body>
+</html>
