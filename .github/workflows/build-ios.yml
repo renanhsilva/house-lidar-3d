@@ -4,14 +4,20 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      mac:
+        description: macOS runner
+        type: choice
+        options: [macos-15-intel, macos-26]
+        default: macos-15-intel
 
 concurrency:
-  group: build-ios-${{ github.ref }}
+  group: build-ios-${{ github.ref }}-${{ inputs.mac || 'macos-15-intel' }}
   cancel-in-progress: true
 
 jobs:
   build-ios:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.mac || 'macos-15-intel' }}
 
     steps:
       - name: Checkout repository
@@ -78,7 +84,7 @@ jobs:
           device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for group in json.load(sys.stdin)["devices"].values() for d in group if d["name"].startswith("iPhone")))')
           xcrun simctl boot "$device"
           xcrun --sdk iphonesimulator swiftc -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
-            -target x86_64-apple-ios17.0-simulator HouseLidar3D/Models/*.swift Tests/PackageSmoke.swift -o "$RUNNER_TEMP/check-package"
+            -target "$(uname -m)-apple-ios17.0-simulator" HouseLidar3D/Models/*.swift Tests/PackageSmoke.swift -o "$RUNNER_TEMP/check-package"
           xcrun simctl bootstatus "$device" -b
           xcrun simctl spawn "$device" "$RUNNER_TEMP/check-package" | tee "$RUNNER_TEMP/package-test.log"
           python3 Tests/check_package.py "$(sed -n 's/^OUTPUT_ZIP=//p' "$RUNNER_TEMP/package-test.log")"
