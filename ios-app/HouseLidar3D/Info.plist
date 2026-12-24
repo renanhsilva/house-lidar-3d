@@ -17,10 +17,14 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSRequiresIPhoneOS</key>
+    <true/>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
     <key>UIApplicationSceneManifest</key>
     <dict>
@@ -41,15 +45,6 @@
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
     <key>NSCameraUsageDescription</key>
-    <string>Precisamos da camera e do sensor LiDAR para escanear sua casa em 3D.</string>
-    <key>NSLocalNetworkUsageDescription</key>
-    <string>Precisamos acessar sua rede Wi-Fi local para enviar os modelos 3D ao servidor no seu PC.</string>
-    <key>NSAppTransportSecurity</key>
-    <dict>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
-        <key>NSAllowsArbitraryLoads</key>
-        <true/>
-    </dict>
+    <string>Precisamos da camera e do sensor LiDAR para escanear sua casa em 3D e capturar fotos de referencia dos moveis e cores.</string>
 </dict>
 </plist>

@@ -7,7 +7,44 @@ struct BlueprintElement: Codable, Identifiable {
     let type: String
     let category: String
     let dimensions: [Float] // [width, height, depth] in meters
-    let transform: [Float]  // 16 floats column-major (matches Three.js Matrix4.fromArray)
+    let transform: [Float]  // 16 floats column-major
+
+    var widthMeters: Float { dimensions.count > 0 ? dimensions[0] : 0 }
+    var heightMeters: Float { dimensions.count > 1 ? dimensions[1] : 0 }
+    var depthMeters: Float { dimensions.count > 2 ? dimensions[2] : 0 }
+
+    var positionX: Float { transform.count == 16 ? transform[12] : 0 }
+    var positionY: Float { transform.count == 16 ? transform[13] : 0 }
+    var positionZ: Float { transform.count == 16 ? transform[14] : 0 }
+
+    var localizedCategory: String {
+        switch category.lowercased() {
+        case "chair": return "Cadeira"
+        case "table": return "Mesa"
+        case "sofa": return "Sofa"
+        case "bed": return "Cama"
+        case "storage": return "Armario / Estante"
+        case "television": return "TV"
+        case "refrigerator": return "Geladeira"
+        case "stove": return "Fogao"
+        case "oven": return "Forno"
+        case "dishwasher": return "Lava-loucas"
+        case "washerdryer": return "Lavadora / Secadora"
+        case "sink": return "Pia"
+        case "bathtub": return "Banheira"
+        case "toilet": return "Vaso Sanitario"
+        case "fireplace": return "Lareira"
+        case "stairs": return "Escada"
+        default: return category.capitalized
+        }
+    }
+}
+
+struct CapturedPhotoMeta: Codable, Identifiable {
+    let id: String
+    let fileName: String
+    let capturedAt: String
+    let cameraTransform: [Float]
 }
 
 struct RoomBlueprint: Codable {
@@ -19,8 +56,14 @@ struct RoomBlueprint: Codable {
     let windows: [BlueprintElement]
     let openings: [BlueprintElement]
     let objects: [BlueprintElement]
+    let photos: [CapturedPhotoMeta]
 
-    static func from(capturedRoom: CapturedRoom, id: String, name: String) -> RoomBlueprint {
+    static func from(
+        capturedRoom: CapturedRoom,
+        id: String,
+        name: String,
+        photos: [CapturedPhotoMeta]
+    ) -> RoomBlueprint {
         let iso = ISO8601DateFormatter().string(from: Date())
         return RoomBlueprint(
             id: id,
@@ -30,7 +73,8 @@ struct RoomBlueprint: Codable {
             doors: capturedRoom.doors.map { mapSurface($0, type: "door") },
             windows: capturedRoom.windows.map { mapSurface($0, type: "window") },
             openings: capturedRoom.openings.map { mapSurface($0, type: "opening") },
-            objects: capturedRoom.objects.map { mapObject($0) }
+            objects: capturedRoom.objects.map { mapObject($0) },
+            photos: photos
         )
     }
 
@@ -54,7 +98,7 @@ struct RoomBlueprint: Codable {
         )
     }
 
-    private static func flattenMatrix(_ m: simd_float4x4) -> [Float] {
+    static func flattenMatrix(_ m: simd_float4x4) -> [Float] {
         [
             m.columns.0.x, m.columns.0.y, m.columns.0.z, m.columns.0.w,
             m.columns.1.x, m.columns.1.y, m.columns.1.z, m.columns.1.w,
@@ -64,16 +108,19 @@ struct RoomBlueprint: Codable {
     }
 }
 
-struct SavedScan: Identifiable, Codable {
+struct CapturedPhotoDraft {
+    let jpegData: Data
+    let cameraTransform: [Float]
+    let capturedAt: Date
+}
+
+struct SavedScan: Identifiable, Codable, Hashable {
     let id: String
     var name: String
     let createdAt: Date
     let wallCount: Int
     let objectCount: Int
-    var uploaded: Bool
-
-    var usdzFileName: String { "\(id).usdz" }
-    var jsonFileName: String { "\(id).json" }
+    let photoCount: Int
 }
 
 @MainActor
@@ -82,7 +129,7 @@ final class ScanStore: ObservableObject {
 
     private let fileManager = FileManager.default
 
-    var scansDirectory: URL {
+    var scansRootDirectory: URL {
         let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = docs.appendingPathComponent("Scans", isDirectory: true)
         if !fileManager.fileExists(atPath: dir.path) {
@@ -92,22 +139,43 @@ final class ScanStore: ObservableObject {
     }
 
     private var indexURL: URL {
-        scansDirectory.appendingPathComponent("index.json")
+        scansRootDirectory.appendingPathComponent("index.json")
     }
 
     init() {
         loadIndex()
     }
 
+    func folderURL(for scan: SavedScan) -> URL {
+        scansRootDirectory.appendingPathComponent(scan.id, isDirectory: true)
+    }
+
     func usdzURL(for scan: SavedScan) -> URL {
-        scansDirectory.appendingPathComponent(scan.usdzFileName)
+        folderURL(for: scan).appendingPathComponent("modelo3d.usdz")
     }
 
     func jsonURL(for scan: SavedScan) -> URL {
-        scansDirectory.appendingPathComponent(scan.jsonFileName)
+        folderURL(for: scan).appendingPathComponent("planta.json")
     }
 
-    func save(capturedRoom: CapturedRoom, name: String) throws -> SavedScan {
+    func photosFolderURL(for scan: SavedScan) -> URL {
+        folderURL(for: scan).appendingPathComponent("fotos", isDirectory: true)
+    }
+
+    func photoURLs(for scan: SavedScan) -> [URL] {
+        let dir = photosFolderURL(for: scan)
+        guard let files = try? fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return []
+        }
+        return files.filter { $0.pathExtension.lowercased() == "jpg" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    func loadBlueprint(for scan: SavedScan) -> RoomBlueprint? {
+        guard let data = try? Data(contentsOf: jsonURL(for: scan)) else { return nil }
+        return try? JSONDecoder().decode(RoomBlueprint.self, from: data)
+    }
+
+    func save(capturedRoom: CapturedRoom, name: String, photos: [CapturedPhotoDraft]) throws -> SavedScan {
         let id = UUID().uuidString
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "Comodo \(scans.count + 1)"
@@ -119,15 +187,38 @@ final class ScanStore: ObservableObject {
             createdAt: Date(),
             wallCount: capturedRoom.walls.count,
             objectCount: capturedRoom.objects.count,
-            uploaded: false
+            photoCount: photos.count
         )
 
-        // Export USDZ (native Apple 3D format)
-        let usdzDestination = usdzURL(for: scan)
-        try capturedRoom.export(to: usdzDestination, exportOptions: .parametric)
+        let scanDir = folderURL(for: scan)
+        let photosDir = photosFolderURL(for: scan)
+        try fileManager.createDirectory(at: photosDir, withIntermediateDirectories: true)
 
-        // Export JSON blueprint (exact geometry + transforms for Three.js viewer)
-        let blueprint = RoomBlueprint.from(capturedRoom: capturedRoom, id: id, name: cleanName)
+        // 1. Export USDZ (native Apple 3D model)
+        try capturedRoom.export(to: usdzURL(for: scan), exportOptions: .parametric)
+
+        // 2. Save captured photos (colors, textures, small objects context)
+        let isoFormatter = ISO8601DateFormatter()
+        var photoMetas: [CapturedPhotoMeta] = []
+        for (idx, draft) in photos.enumerated() {
+            let fileName = String(format: "foto_%03d.jpg", idx + 1)
+            let dest = photosDir.appendingPathComponent(fileName)
+            try draft.jpegData.write(to: dest, options: .atomic)
+            photoMetas.append(CapturedPhotoMeta(
+                id: UUID().uuidString,
+                fileName: fileName,
+                capturedAt: isoFormatter.string(from: draft.capturedAt),
+                cameraTransform: draft.cameraTransform
+            ))
+        }
+
+        // 3. Export JSON blueprint (walls, doors, windows, furniture dimensions + photo metadata)
+        let blueprint = RoomBlueprint.from(
+            capturedRoom: capturedRoom,
+            id: id,
+            name: cleanName,
+            photos: photoMetas
+        )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted]
         let jsonData = try encoder.encode(blueprint)
@@ -138,16 +229,8 @@ final class ScanStore: ObservableObject {
         return scan
     }
 
-    func markUploaded(scanID: String) {
-        if let idx = scans.firstIndex(where: { $0.id == scanID }) {
-            scans[idx].uploaded = true
-            persistIndex()
-        }
-    }
-
     func delete(scan: SavedScan) {
-        try? fileManager.removeItem(at: usdzURL(for: scan))
-        try? fileManager.removeItem(at: jsonURL(for: scan))
+        try? fileManager.removeItem(at: folderURL(for: scan))
         scans.removeAll { $0.id == scan.id }
         persistIndex()
     }

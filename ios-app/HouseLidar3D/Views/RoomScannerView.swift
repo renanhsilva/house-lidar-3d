@@ -1,11 +1,15 @@
 import SwiftUI
 import RoomPlan
+import ARKit
+import CoreImage
 
 @objc(RoomCaptureCoordinator)
 final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptureSessionDelegate {
     var parent: RoomCaptureRepresentable
     weak var captureView: RoomCaptureView?
     var hasStopped = false
+    private let ciContext = CIContext()
+    private var lastHandledTrigger = 0
 
     init(parent: RoomCaptureRepresentable) {
         self.parent = parent
@@ -18,6 +22,35 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
     }
 
     func encode(with coder: NSCoder) {}
+
+    func handlePhotoTrigger(_ trigger: Int) {
+        guard trigger != lastHandledTrigger, !hasStopped else { return }
+        lastHandledTrigger = trigger
+        snapCurrentARFrame()
+    }
+
+    private func snapCurrentARFrame() {
+        guard let frame = captureView?.captureSession.arSession.currentFrame else { return }
+        let pixelBuffer = frame.capturedImage
+        let transform = RoomBlueprint.flattenMatrix(frame.camera.transform)
+
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let extent = ciImage.extent
+        guard let cgImage = ciContext.createCGImage(ciImage, from: extent) else { return }
+
+        // ARKit camera buffer is landscape-right; rotate to portrait for natural viewing
+        let uiImage = UIImage(cgImage: cgImage, scale: 1.0, orientation: .right)
+        guard let jpegData = uiImage.jpegData(compressionQuality: 0.78) else { return }
+
+        let draft = CapturedPhotoDraft(
+            jpegData: jpegData,
+            cameraTransform: transform,
+            capturedAt: Date()
+        )
+        DispatchQueue.main.async {
+            self.parent.onPhotoCaptured(draft)
+        }
+    }
 
     func captureView(shouldPresent roomDataForProcessing: CapturedRoomData, error: Error?) -> Bool {
         if let error = error {
@@ -42,6 +75,8 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
 
 struct RoomCaptureRepresentable: UIViewRepresentable {
     @Binding var isScanning: Bool
+    @Binding var photoTrigger: Int
+    var onPhotoCaptured: (CapturedPhotoDraft) -> Void
     var onFinished: (CapturedRoom) -> Void
     var onError: (String) -> Void
 
@@ -61,6 +96,8 @@ struct RoomCaptureRepresentable: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: RoomCaptureView, context: Context) {
+        context.coordinator.handlePhotoTrigger(photoTrigger)
+
         if !isScanning && !context.coordinator.hasStopped {
             context.coordinator.hasStopped = true
             uiView.captureSession.stop()
@@ -73,16 +110,28 @@ struct RoomScannerSheet: View {
     @State private var isScanning = true
     @State private var isProcessing = false
     @State private var capturedRoom: CapturedRoom?
+    @State private var capturedPhotos: [CapturedPhotoDraft] = []
+    @State private var autoPhotoEnabled = true
+    @State private var photoTrigger = 0
     @State private var roomName = ""
     @State private var errorMessage: String?
 
-    var onSave: (CapturedRoom, String) -> Void
+    private let autoPhotoTimer = Timer.publish(every: 3.5, on: .main, in: .common).autoconnect()
+
+    var onSave: (CapturedRoom, String, [CapturedPhotoDraft]) -> Void
 
     var body: some View {
         NavigationStack {
             ZStack {
                 RoomCaptureRepresentable(
                     isScanning: $isScanning,
+                    photoTrigger: $photoTrigger,
+                    onPhotoCaptured: { draft in
+                        // Cap at 40 photos per room to keep storage lightweight
+                        if capturedPhotos.count < 40 {
+                            capturedPhotos.append(draft)
+                        }
+                    },
                     onFinished: { room in
                         self.capturedRoom = room
                         self.isProcessing = false
@@ -93,8 +142,44 @@ struct RoomScannerSheet: View {
                     }
                 )
                 .ignoresSafeArea()
+                .onReceive(autoPhotoTimer) { _ in
+                    if isScanning && autoPhotoEnabled && !isProcessing {
+                        photoTrigger += 1
+                    }
+                }
 
                 VStack {
+                    if isScanning && !isProcessing {
+                        HStack {
+                            Label("\(capturedPhotos.count) fotos", systemImage: "photo.stack")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Color.black.opacity(0.65))
+                                .cornerRadius(20)
+
+                            Spacer()
+
+                            Button {
+                                autoPhotoEnabled.toggle()
+                            } label: {
+                                Label(
+                                    autoPhotoEnabled ? "Foto Auto: ON" : "Foto Auto: OFF",
+                                    systemImage: autoPhotoEnabled ? "camera.metering.center.weighted" : "camera.slash"
+                                )
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(autoPhotoEnabled ? Color.green.opacity(0.8) : Color.gray.opacity(0.75))
+                                .cornerRadius(20)
+                            }
+                        }
+                        .padding(.horizontal)
+                        .padding(.top, 8)
+                    }
+
                     Spacer()
 
                     if let error = errorMessage {
@@ -111,7 +196,7 @@ struct RoomScannerSheet: View {
                         HStack(spacing: 12) {
                             ProgressView()
                                 .tint(.white)
-                            Text("Processando malha 3D...")
+                            Text("Processando planta 3D e moveis...")
                                 .foregroundColor(.white)
                                 .fontWeight(.semibold)
                         }
@@ -124,16 +209,16 @@ struct RoomScannerSheet: View {
                             Text("Escaneamento concluido!")
                                 .font(.headline)
                                 .foregroundColor(.white)
-                            Text("\(room.walls.count) paredes • \(room.objects.count) objetos")
+                            Text("\(room.walls.count) paredes • \(room.objects.count) moveis • \(capturedPhotos.count) fotos")
                                 .font(.subheadline)
                                 .foregroundColor(.white.opacity(0.85))
 
-                            TextField("Nome do comodo (ex: Sala, Quarto)", text: $roomName)
+                            TextField("Nome do comodo (ex: Sala, Quarto, Cozinha)", text: $roomName)
                                 .textFieldStyle(.roundedBorder)
                                 .padding(.horizontal)
 
                             Button {
-                                onSave(room, roomName)
+                                onSave(room, roomName, capturedPhotos)
                                 dismiss()
                             } label: {
                                 Label("Salvar Comodo 3D", systemImage: "checkmark.circle.fill")
@@ -152,7 +237,7 @@ struct RoomScannerSheet: View {
                         .padding()
                     } else {
                         VStack(spacing: 10) {
-                            Text("Aponte o iPhone devagar para paredes, cantos e moveis")
+                            Text("Aponte devagar para paredes, cantos e moveis")
                                 .font(.caption)
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 14)
@@ -160,17 +245,31 @@ struct RoomScannerSheet: View {
                                 .background(Color.black.opacity(0.6))
                                 .cornerRadius(10)
 
-                            Button {
-                                isProcessing = true
-                                isScanning = false
-                            } label: {
-                                Label("Finalizar Scan", systemImage: "stop.circle.fill")
-                                    .font(.headline)
-                                    .padding(.horizontal, 28)
-                                    .padding(.vertical, 14)
-                                    .background(Color.blue)
-                                    .foregroundColor(.white)
-                                    .cornerRadius(30)
+                            HStack(spacing: 16) {
+                                Button {
+                                    photoTrigger += 1
+                                } label: {
+                                    Label("Foto", systemImage: "camera.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .padding(.horizontal, 18)
+                                        .padding(.vertical, 14)
+                                        .background(Color.white.opacity(0.25))
+                                        .foregroundColor(.white)
+                                        .cornerRadius(30)
+                                }
+
+                                Button {
+                                    isProcessing = true
+                                    isScanning = false
+                                } label: {
+                                    Label("Finalizar Scan", systemImage: "stop.circle.fill")
+                                        .font(.headline)
+                                        .padding(.horizontal, 24)
+                                        .padding(.vertical, 14)
+                                        .background(Color.blue)
+                                        .foregroundColor(.white)
+                                        .cornerRadius(30)
+                                }
                             }
                         }
                         .padding(.bottom, 30)
