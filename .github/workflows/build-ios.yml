@@ -2,7 +2,7 @@ name: Build iOS IPA (Unsigned)
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, feature/lidar-mesh-floorplan ]
   workflow_dispatch:
 
 concurrency:

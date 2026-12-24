@@ -9,7 +9,13 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
     weak var captureView: RoomCaptureView?
     var hasStopped = false
     private let ciContext = CIContext()
+    private let photoQueue = DispatchQueue(label: "com.local.houselidar3d.photo", qos: .utility)
+    private var photoBusy = false
     private var lastHandledTrigger = 0
+    private var lastManualTrigger = 0
+    private var lastAutoPosition: SIMD3<Float>?
+    private var lastAutoForward: SIMD3<Float>?
+    private var lastAutoDate = Date.distantPast
     private let photoBuffer = PhotoBuffer()
     private var depthFrames = 0
     private var rooms: [CapturedRoom] = []
@@ -100,16 +106,62 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
 
     func encode(with coder: NSCoder) {}
 
-    func handlePhotoTrigger(_ trigger: Int) {
-        guard trigger != lastHandledTrigger, !hasStopped else { return }
-        lastHandledTrigger = trigger
-        snapCurrentARFrame()
+    func handlePhotoTrigger(_ trigger: Int, manualTrigger: Int) {
+        guard !hasStopped else { return }
+        if manualTrigger != lastManualTrigger {
+            lastManualTrigger = manualTrigger
+            snapCurrentARFrame(manual: true)
+        } else if trigger != lastHandledTrigger {
+            lastHandledTrigger = trigger
+            snapCurrentARFrame(manual: false)
+        }
     }
 
-    private func snapCurrentARFrame() {
-        guard let frame = captureView?.captureSession.arSession.currentFrame else { return }
+    private func snapCurrentARFrame(manual: Bool) {
+        guard !hasStopped, !photoBusy,
+              let frame = captureView?.captureSession.arSession.currentFrame else { return }
+
+        let col3 = frame.camera.transform.columns.3
+        let col2 = frame.camera.transform.columns.2
+        let pos = SIMD3<Float>(col3.x, col3.y, col3.z)
+        let fwdRaw = SIMD3<Float>(-col2.x, -col2.y, -col2.z)
+        let fwdLen = simd_length(fwdRaw)
+        let fwd = fwdLen > 0.0001 ? fwdRaw / fwdLen : SIMD3<Float>(0, 0, -1)
+
+        if !manual {
+            if case .notAvailable = frame.camera.trackingState { return }
+            if let lp = lastAutoPosition, let lf = lastAutoForward {
+                let moved = simd_distance(lp, pos)
+                let dot = max(-1, min(1, simd_dot(lf, fwd)))
+                let deg = acos(dot) * 180 / Float.pi
+                let elapsed = Date().timeIntervalSince(lastAutoDate)
+                let shouldCapture = moved >= 0.25 || deg >= 12 || (elapsed >= 4.0 && (moved >= 0.05 || deg >= 4))
+                guard shouldCapture else { return }
+            }
+        }
+        lastAutoPosition = pos
+        lastAutoForward = fwd
+        lastAutoDate = Date()
+
+        // Reservoir sampling: decide BEFORE building ColorSample to avoid ~90% wasted CPU/battery after photo #64.
+        if frame.sceneDepth != nil {
+            let slot = depthFrames < 64 ? depthFrames : Int.random(in: 0...depthFrames)
+            depthFrames += 1
+            if slot < 64, let sample = ColorSample(frame: frame) {
+                if samples.count < 64 {
+                    samples.append(sample)
+                } else {
+                    samples[slot] = sample
+                }
+            }
+        }
+
         let pixelBuffer = frame.capturedImage
         let transform = RoomBlueprint.flattenMatrix(frame.camera.transform)
+        let k = frame.camera.intrinsics
+        let trackingDesc = String(describing: frame.camera.trackingState)
+        let capturedAt = Date().addingTimeInterval(frame.timestamp - ProcessInfo.processInfo.systemUptime)
+        let currentSection = rooms.count + 1
 
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
         let extent = ciImage.extent
@@ -123,41 +175,44 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
         case .portraitUpsideDown: orientation = .left; rotation = 270
         default: orientation = .right; rotation = 90
         }
-        let photo = UIImage(cgImage: cgImage, scale: 1, orientation: orientation)
-        guard let jpeg = photo.jpegData(compressionQuality: 0.85) else { return }
-        let fileURL: URL
-        do {
-            fileURL = try photoBuffer.store(jpeg)
-        } catch {
-            DispatchQueue.main.async {
-                self.parent.onPhotoError("Falha ao gravar foto. Confira o espaço livre e tente novamente.")
-            }
-            return
-        }
+        let sensorWidth = cgImage.width
+        let sensorHeight = cgImage.height
+        let outputWidth = (rotation == 90 || rotation == 270) ? sensorHeight : sensorWidth
+        let outputHeight = (rotation == 90 || rotation == 270) ? sensorWidth : sensorHeight
 
-        // Reservoir sampling bounds only the color cache used for the mesh.
-        if let sample = ColorSample(frame: frame) {
-            depthFrames += 1
-            if samples.count < 64 {
-                samples.append(sample)
-            } else {
-                let slot = Int.random(in: 0..<depthFrames)
-                if slot < samples.count { samples[slot] = sample }
-            }
-        }
-        let k = frame.camera.intrinsics
         let calibration = PhotoCalibration(
             intrinsics: [k[0].x, k[0].y, k[0].z, k[1].x, k[1].y, k[1].z, k[2].x, k[2].y, k[2].z],
-            sensorWidth: cgImage.width, sensorHeight: cgImage.height,
-            clockwiseRotationDegrees: rotation, tracking: String(describing: frame.camera.trackingState)
+            sensorWidth: sensorWidth, sensorHeight: sensorHeight,
+            outputWidth: outputWidth, outputHeight: outputHeight,
+            clockwiseRotationDegrees: rotation, tracking: trackingDesc
         )
-        let draft = CapturedPhotoDraft(
-            buffer: photoBuffer, fileURL: fileURL, cameraTransform: transform,
-            capturedAt: Date().addingTimeInterval(frame.timestamp - ProcessInfo.processInfo.systemUptime),
-            calibration: calibration, section: rooms.count + 1
-        )
-        DispatchQueue.main.async {
-            self.parent.onPhotoCaptured(draft)
+
+        let buffer = photoBuffer
+        photoBusy = true
+        photoQueue.async { [weak self] in
+            let photo = UIImage(cgImage: cgImage, scale: 1, orientation: orientation)
+            guard let jpeg = photo.jpegData(compressionQuality: 0.85) else {
+                DispatchQueue.main.async { self?.photoBusy = false }
+                return
+            }
+            do {
+                let fileURL = try buffer.store(jpeg)
+                let draft = CapturedPhotoDraft(
+                    buffer: buffer, fileURL: fileURL, cameraTransform: transform,
+                    capturedAt: capturedAt, calibration: calibration, section: currentSection
+                )
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.photoBusy = false
+                    self.parent.onPhotoCaptured(draft)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.photoBusy = false
+                    self.parent.onPhotoError("Falha ao gravar foto. Confira o espaço livre e tente novamente.")
+                }
+            }
         }
     }
 
@@ -194,6 +249,7 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
 struct RoomCaptureRepresentable: UIViewRepresentable {
     @Binding var isScanning: Bool
     @Binding var photoTrigger: Int
+    @Binding var manualPhotoTrigger: Int
     let marker: Int
     var onSection: (Int, Bool) -> Void
     var onMesh: (LidarMesh) -> Void
@@ -213,6 +269,7 @@ struct RoomCaptureRepresentable: UIViewRepresentable {
             let tracking = ARWorldTrackingConfiguration()
             tracking.sceneReconstruction = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
                 ? .meshWithClassification : .mesh
+            tracking.planeDetection = [.horizontal, .vertical]
             if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
                 tracking.frameSemantics.insert(.sceneDepth)
             }
@@ -237,7 +294,7 @@ struct RoomCaptureRepresentable: UIViewRepresentable {
 
     func updateUIView(_ uiView: RoomCaptureView, context: Context) {
         context.coordinator.markSection(marker, in: uiView)
-        context.coordinator.handlePhotoTrigger(photoTrigger)
+        context.coordinator.handlePhotoTrigger(photoTrigger, manualTrigger: manualPhotoTrigger)
 
         if !isScanning && !context.coordinator.hasStopped {
             context.coordinator.finish(uiView)
@@ -258,6 +315,7 @@ struct RoomScannerSheet: View {
     @State private var capturedPhotos: [CapturedPhotoDraft] = []
     @State private var autoPhotoEnabled = true
     @State private var photoTrigger = 0
+    @State private var manualPhotoTrigger = 0
     @State private var roomName = ""
     @State private var errorMessage: String?
 
@@ -271,6 +329,7 @@ struct RoomScannerSheet: View {
                 RoomCaptureRepresentable(
                     isScanning: $isScanning,
                     photoTrigger: $photoTrigger,
+                    manualPhotoTrigger: $manualPhotoTrigger,
                     marker: marker,
                     onSection: { number, changing in
                         section = number
@@ -420,7 +479,7 @@ struct RoomScannerSheet: View {
 
                             HStack(spacing: 16) {
                                 Button {
-                                    photoTrigger += 1
+                                    manualPhotoTrigger += 1
                                 } label: {
                                     Label("Foto", systemImage: "camera.fill")
                                         .font(.subheadline.weight(.semibold))

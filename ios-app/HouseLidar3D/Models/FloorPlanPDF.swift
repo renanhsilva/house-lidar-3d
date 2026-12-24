@@ -8,11 +8,11 @@ enum FloorPlanPDF {
             (room.windows, "Janela", .systemBlue), (room.openings, "Vão", .systemGreen),
             (room.objects, "Móvel", .systemIndigo)
         ]
-        let items = groups.flatMap { $0.0 }
+        let items = (room.floors ?? []) + groups.flatMap { $0.0 }
         guard !items.isEmpty else { return }
         var extent = CGRect.null
         for item in items {
-            let half = CGFloat(max(item.widthMeters, item.depthMeters)) * 0.55
+            let half = CGFloat(max(item.widthMeters, max(item.heightMeters, item.depthMeters))) * 0.55
             extent = extent.union(CGRect(x: CGFloat(item.positionX) - half,
                                          y: CGFloat(item.positionZ) - half,
                                          width: 2 * half, height: 2 * half))
@@ -27,7 +27,37 @@ enum FloorPlanPDF {
             page.beginPage()
             let ctx = page.cgContext
             label(String(room.name.prefix(45)), 30, 20, 20)
-            label("Planta LiDAR   /   Medidas aproximadas em metros", 30, 49, 11)
+            let subtitle: String
+            if let sectionCount = room.sectionCount, sectionCount > 1 {
+                subtitle = "Planta LiDAR   /   \(sectionCount) trechos   /   Medidas aproximadas em metros"
+            } else {
+                subtitle = "Planta LiDAR   /   Medidas aproximadas em metros"
+            }
+            label(subtitle, 30, 49, 11)
+            for floor in room.floors ?? [] {
+                let m = floor.transform
+                guard m.count == 16 else { continue }
+                func worldXZ(_ x: Float, _ y: Float, _ z: Float) -> CGPoint {
+                    let wx = m[12] + x * m[0] + y * m[4] + z * m[8]
+                    let wz = m[14] + x * m[2] + y * m[6] + z * m[10]
+                    return CGPoint(x: 421 + (CGFloat(wx) - extent.midX) * scale,
+                                   y: 302 + (CGFloat(wz) - extent.midY) * scale)
+                }
+                let shape: [CGPoint]
+                if let corners = floor.polygonCorners, corners.count >= 3 {
+                    shape = corners.map { worldXZ($0[0], $0[1], $0[2]) }
+                } else {
+                    let hw = floor.widthMeters / 2
+                    let hh = floor.heightMeters / 2
+                    shape = [worldXZ(-hw, -hh, 0), worldXZ(hw, -hh, 0), worldXZ(hw, hh, 0), worldXZ(-hw, hh, 0)]
+                }
+                ctx.saveGState()
+                ctx.addLines(between: shape)
+                ctx.closePath()
+                ctx.setFillColor(UIColor(white: 0.94, alpha: 1).cgColor)
+                ctx.fillPath()
+                ctx.restoreGState()
+            }
             var number = 0
             var tags: [(CGPoint, String, UIColor)] = []
             for (elements, kind, color) in groups {

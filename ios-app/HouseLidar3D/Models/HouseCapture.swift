@@ -9,6 +9,7 @@ struct HouseCapture {
     let doors: [Surface]
     let windows: [Surface]
     let openings: [Surface]
+    let floors: [Surface]
     let objects: [CapturedRoom.Object]
     let rooms: [CapturedRoom]
     let merged: Bool
@@ -19,14 +20,22 @@ struct HouseCapture {
            let house = try? await StructureBuilder(options: [.beautifyObjects]).capturedStructure(from: parts),
            !house.walls.isEmpty, house.rooms.count == parts.count {
             return HouseCapture(walls: house.walls, doors: house.doors, windows: house.windows,
-                                openings: house.openings, objects: house.objects, rooms: parts,
+                                openings: house.openings, floors: house.floors,
+                                objects: house.objects, rooms: parts,
                                 merged: true, export: { url in
                 try house.export(to: url, exportOptions: .parametric)
             })
         }
+        let collectedFloors: [Surface]
+        if #available(iOS 17.0, *) {
+            collectedFloors = parts.flatMap(\.floors)
+        } else {
+            collectedFloors = []
+        }
         // Keep the common coordinates even if RoomPlan cannot merge a particular doorway.
         return HouseCapture(walls: parts.flatMap(\.walls), doors: parts.flatMap(\.doors),
                             windows: parts.flatMap(\.windows), openings: parts.flatMap(\.openings),
+                            floors: collectedFloors,
                             objects: parts.flatMap(\.objects), rooms: parts, merged: parts.count == 1,
                             export: { url in
             if let room = parts.first, parts.count == 1 {

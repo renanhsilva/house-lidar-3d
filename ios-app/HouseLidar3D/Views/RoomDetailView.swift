@@ -30,10 +30,12 @@ struct QuickLookPreview: UIViewControllerRepresentable {
 struct Floorplan2DView: View {
     let blueprint: RoomBlueprint
     var pose: CameraPose? = nil
+    var allPoses: [CameraPose] = []
 
     var body: some View {
         Canvas { context, size in
-            let allItems = blueprint.walls + blueprint.doors + blueprint.windows + blueprint.openings + blueprint.objects
+            let floors = blueprint.floors ?? []
+            let allItems = floors + blueprint.walls + blueprint.doors + blueprint.windows + blueprint.openings + blueprint.objects
             guard !allItems.isEmpty else { return }
 
             var minX = Float.greatestFiniteMagnitude
@@ -42,13 +44,19 @@ struct Floorplan2DView: View {
             var maxZ = -Float.greatestFiniteMagnitude
 
             for item in allItems {
-                let half = max(item.widthMeters, item.depthMeters) * 0.6
+                let half = max(item.widthMeters, max(item.heightMeters, item.depthMeters)) * 0.6
                 minX = min(minX, item.positionX - half)
                 maxX = max(maxX, item.positionX + half)
                 minZ = min(minZ, item.positionZ - half)
                 maxZ = max(maxZ, item.positionZ + half)
             }
 
+            for p in allPoses.map(\.position) {
+                minX = min(minX, p[0])
+                maxX = max(maxX, p[0])
+                minZ = min(minZ, p[2])
+                maxZ = max(maxZ, p[2])
+            }
             if let p = pose?.position {
                 minX = min(minX, p[0])
                 maxX = max(maxX, p[0])
@@ -83,24 +91,57 @@ struct Floorplan2DView: View {
                 ctx.stroke(Path(rect), with: .color(color), lineWidth: 1.5)
             }
 
+            for floor in floors {
+                let m = floor.transform
+                guard m.count == 16 else { continue }
+                func screenPoint(_ x: Float, _ y: Float, _ z: Float) -> CGPoint {
+                    let wx = m[12] + x * m[0] + y * m[4] + z * m[8]
+                    let wz = m[14] + x * m[2] + y * m[6] + z * m[10]
+                    return CGPoint(x: offsetX + CGFloat(wx - minX) * scale,
+                                   y: offsetY + CGFloat(wz - minZ) * scale)
+                }
+                let shape: [CGPoint]
+                if let corners = floor.polygonCorners, corners.count >= 3 {
+                    shape = corners.map { screenPoint($0[0], $0[1], $0[2]) }
+                } else {
+                    let hw = floor.widthMeters / 2
+                    let hh = floor.heightMeters / 2
+                    shape = [screenPoint(-hw, -hh, 0), screenPoint(hw, -hh, 0), screenPoint(hw, hh, 0), screenPoint(-hw, hh, 0)]
+                }
+                var path = Path()
+                path.addLines(shape)
+                path.closeSubpath()
+                context.fill(path, with: .color(Color(red: 0.14, green: 0.19, blue: 0.30)))
+            }
             for wall in blueprint.walls { drawBox(wall, color: .white, fillOpacity: 0.9) }
             for door in blueprint.doors { drawBox(door, color: .orange, fillOpacity: 0.85) }
             for window in blueprint.windows { drawBox(window, color: .cyan, fillOpacity: 0.75) }
             for opening in blueprint.openings { drawBox(opening, color: .green, fillOpacity: 0.85) }
             for obj in blueprint.objects { drawBox(obj, color: .indigo, fillOpacity: 0.55) }
-            if let pose {
-                context.translateBy(x: offsetX + CGFloat(pose.position[0] - minX) * scale,
-                                    y: offsetY + CGFloat(pose.position[2] - minZ) * scale)
-                context.fill(Path(ellipseIn: CGRect(x: -5, y: -5, width: 10, height: 10)), with: .color(.red))
-                if let angle = pose.headingDegrees {
-                    context.rotate(by: .degrees(Double(angle)))
+
+            func drawArrow(_ itemPose: CameraPose, color: Color, dotRadius: CGFloat, arrowLength: CGFloat, halfWidth: CGFloat) {
+                var ctx = context
+                ctx.translateBy(x: offsetX + CGFloat(itemPose.position[0] - minX) * scale,
+                                y: offsetY + CGFloat(itemPose.position[2] - minZ) * scale)
+                ctx.fill(Path(ellipseIn: CGRect(x: -dotRadius, y: -dotRadius, width: dotRadius * 2, height: dotRadius * 2)),
+                         with: .color(color))
+                if let angle = itemPose.headingDegrees {
+                    ctx.rotate(by: .degrees(Double(angle)))
                     var arrow = Path()
-                    arrow.move(to: CGPoint(x: 0, y: -22))
-                    arrow.addLine(to: CGPoint(x: -7, y: -5))
-                    arrow.addLine(to: CGPoint(x: 7, y: -5))
+                    arrow.move(to: CGPoint(x: 0, y: -arrowLength))
+                    arrow.addLine(to: CGPoint(x: -halfWidth, y: -dotRadius))
+                    arrow.addLine(to: CGPoint(x: halfWidth, y: -dotRadius))
                     arrow.closeSubpath()
-                    context.fill(arrow, with: .color(.red))
+                    ctx.fill(arrow, with: .color(color))
                 }
+            }
+
+            let allColor: Color = pose == nil ? .red.opacity(0.85) : .red.opacity(0.28)
+            for p in allPoses {
+                drawArrow(p, color: allColor, dotRadius: 3.0, arrowLength: 13, halfWidth: 4.0)
+            }
+            if let pose {
+                drawArrow(pose, color: .red, dotRadius: 5.0, arrowLength: 22, halfWidth: 7.0)
             }
         }
         .background(Color(red: 0.06, green: 0.09, blue: 0.16))
@@ -115,6 +156,7 @@ struct RoomDetailView: View {
     @State private var showing3DPreview = false
     @State private var showingMesh = false
     @State private var showingPlan = false
+    @State private var showPhotoArrows = true
     @State private var selectedPhotoURL: URL?
 
     private var blueprint: RoomBlueprint? {
@@ -178,7 +220,12 @@ struct RoomDetailView: View {
                         Text("Planta baixa")
                             .font(.headline)
 
-                        Floorplan2DView(blueprint: bp)
+                        if !bp.photos.isEmpty {
+                            Toggle("Setas das fotos (\(bp.photos.count))", isOn: $showPhotoArrows)
+                                .font(.caption)
+                        }
+
+                        Floorplan2DView(blueprint: bp, allPoses: showPhotoArrows ? bp.photos.compactMap(\.pose) : [])
                             .frame(height: 240)
 
                         HStack(spacing: 14) {
@@ -310,7 +357,7 @@ struct RoomDetailView: View {
                         Image(uiImage: img).resizable().scaledToFit()
                         if let bp = blueprint,
                            let pose = bp.photos.first(where: { $0.fileName == url.lastPathComponent })?.pose {
-                            Floorplan2DView(blueprint: bp, pose: pose)
+                            Floorplan2DView(blueprint: bp, pose: pose, allPoses: bp.photos.compactMap(\.pose))
                                 .frame(height: 170)
                             HStack {
                                 if let angle = pose.headingDegrees {

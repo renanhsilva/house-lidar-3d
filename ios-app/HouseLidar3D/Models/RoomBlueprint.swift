@@ -8,6 +8,7 @@ struct BlueprintElement: Codable, Identifiable {
     let category: String
     let dimensions: [Float] // [width, height, depth] in meters
     let transform: [Float]  // 16 floats column-major
+    var polygonCorners: [[Float]]? = nil // Optional local-plane corners (iOS 17+ floors/walls)
 
     var widthMeters: Float { dimensions.count > 0 ? dimensions[0] : 0 }
     var heightMeters: Float { dimensions.count > 1 ? dimensions[1] : 0 }
@@ -55,6 +56,8 @@ struct PhotoCalibration: Codable {
     let intrinsics: [Float]
     let sensorWidth: Int
     let sensorHeight: Int
+    var outputWidth: Int? = nil
+    var outputHeight: Int? = nil
     let clockwiseRotationDegrees: Int
     let tracking: String
 }
@@ -85,6 +88,7 @@ struct RoomBlueprint: Codable {
     let doors: [BlueprintElement]
     let windows: [BlueprintElement]
     let openings: [BlueprintElement]
+    var floors: [BlueprintElement]? = nil
     let objects: [BlueprintElement]
     let photos: [CapturedPhotoMeta]
     var sectionCount: Int?
@@ -97,6 +101,7 @@ struct RoomBlueprint: Codable {
         photos: [CapturedPhotoMeta]
     ) -> RoomBlueprint {
         let iso = ISO8601DateFormatter().string(from: Date())
+        let mappedFloors = capturedRoom.floors.map { mapSurface($0, type: "floor") }
         return RoomBlueprint(
             id: id,
             name: name,
@@ -105,6 +110,7 @@ struct RoomBlueprint: Codable {
             doors: capturedRoom.doors.map { mapSurface($0, type: "door") },
             windows: capturedRoom.windows.map { mapSurface($0, type: "window") },
             openings: capturedRoom.openings.map { mapSurface($0, type: "opening") },
+            floors: mappedFloors.isEmpty ? nil : mappedFloors,
             objects: capturedRoom.objects.map { mapObject($0) },
             photos: photos,
             sectionCount: capturedRoom.rooms.count,
@@ -113,12 +119,17 @@ struct RoomBlueprint: Codable {
     }
 
     private static func mapSurface(_ surface: CapturedRoom.Surface, type: String) -> BlueprintElement {
-        BlueprintElement(
+        var corners: [[Float]]? = nil
+        if #available(iOS 17.0, *), !surface.polygonCorners.isEmpty {
+            corners = surface.polygonCorners.map { [$0.x, $0.y, $0.z] }
+        }
+        return BlueprintElement(
             id: surface.identifier.uuidString,
             type: type,
             category: String(describing: surface.category),
             dimensions: [surface.dimensions.x, surface.dimensions.y, max(surface.dimensions.z, 0.08)],
-            transform: flattenMatrix(surface.transform)
+            transform: flattenMatrix(surface.transform),
+            polygonCorners: corners
         )
     }
 

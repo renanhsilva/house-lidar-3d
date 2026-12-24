@@ -23,6 +23,12 @@ struct ContentView: View {
         }
     }
 
+    private var versionText: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "House LiDAR 3D v\(short) (build \(build))"
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -76,6 +82,13 @@ struct ContentView: View {
                             }
                         }
                     }
+                }
+
+                Section {
+                    Text(versionText)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
                 }
             }
             .navigationTitle("House LiDAR 3D")
