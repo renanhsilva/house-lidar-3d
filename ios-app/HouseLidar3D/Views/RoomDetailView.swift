@@ -32,7 +32,7 @@ struct Floorplan2DView: View {
 
     var body: some View {
         Canvas { context, size in
-            let allItems = blueprint.walls + blueprint.doors + blueprint.windows + blueprint.objects
+            let allItems = blueprint.walls + blueprint.doors + blueprint.windows + blueprint.openings + blueprint.objects
             guard !allItems.isEmpty else { return }
 
             var minX = Float.greatestFiniteMagnitude
@@ -69,7 +69,7 @@ struct Floorplan2DView: View {
 
                 var ctx = context
                 ctx.translateBy(x: cx, y: cy)
-                ctx.rotate(by: .radians(-angle))
+                ctx.rotate(by: .radians(angle))
 
                 let rect = CGRect(x: -w / 2, y: -d / 2, width: w, height: d)
                 ctx.fill(Path(rect), with: .color(color.opacity(fillOpacity)))
@@ -79,6 +79,7 @@ struct Floorplan2DView: View {
             for wall in blueprint.walls { drawBox(wall, color: .white, fillOpacity: 0.9) }
             for door in blueprint.doors { drawBox(door, color: .orange, fillOpacity: 0.85) }
             for window in blueprint.windows { drawBox(window, color: .cyan, fillOpacity: 0.75) }
+            for opening in blueprint.openings { drawBox(opening, color: .green, fillOpacity: 0.85) }
             for obj in blueprint.objects { drawBox(obj, color: .indigo, fillOpacity: 0.55) }
         }
         .background(Color(red: 0.06, green: 0.09, blue: 0.16))
@@ -91,6 +92,8 @@ struct RoomDetailView: View {
     @ObservedObject var store: ScanStore
 
     @State private var showing3DPreview = false
+    @State private var showingMesh = false
+    @State private var showingPlan = false
     @State private var selectedPhotoURL: URL?
 
     private var blueprint: RoomBlueprint? {
@@ -104,6 +107,29 @@ struct RoomDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                if FileManager.default.fileExists(atPath: store.meshURL(for: scan).path) {
+                    Button {
+                        showingMesh = true
+                    } label: {
+                        Label("Explorar malha LiDAR", systemImage: "view.3d")
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    ShareLink(item: store.meshURL(for: scan)) {
+                        Label("Exportar malha 3D (.ply)", systemImage: "square.and.arrow.up")
+                    }
+                }
+                if FileManager.default.fileExists(atPath: store.pdfURL(for: scan).path) {
+                    HStack {
+                        Button("Planta com medidas") { showingPlan = true }
+                        Spacer()
+                        ShareLink(item: store.pdfURL(for: scan)) {
+                            Label("PDF", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
                 // Primary 3D & Export actions
                 VStack(spacing: 10) {
                     Button {
@@ -261,6 +287,12 @@ struct RoomDetailView: View {
         }
         .navigationTitle(scan.name)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showingPlan) {
+            QuickLookPreview(url: store.pdfURL(for: scan))
+        }
+        .sheet(isPresented: $showingMesh) {
+            MeshPreview(url: store.meshURL(for: scan))
+        }
         .sheet(isPresented: $showing3DPreview) {
             QuickLookPreview(url: store.usdzURL(for: scan))
                 .ignoresSafeArea()

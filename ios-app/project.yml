@@ -8,8 +8,8 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: "1.1.0"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "3"
     GENERATE_INFOPLIST_FILE: NO
     CODE_SIGNING_ALLOWED: NO
     CODE_SIGNING_REQUIRED: NO
@@ -20,8 +20,6 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: HouseLidar3D
-    info:
-      path: HouseLidar3D/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.local.houselidar3d

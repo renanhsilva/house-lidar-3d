@@ -17,9 +17,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.0</string>
+    <string>1.2.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>UIFileSharingEnabled</key>
@@ -45,6 +45,6 @@
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
     <key>NSCameraUsageDescription</key>
-    <string>Precisamos da camera e do sensor LiDAR para escanear sua casa em 3D e capturar fotos de referencia dos moveis e cores.</string>
+    <string>O House LiDAR 3D usa a câmera e o LiDAR para medir o cômodo, gerar a planta e salvar fotos de referência no iPhone.</string>
 </dict>
 </plist>

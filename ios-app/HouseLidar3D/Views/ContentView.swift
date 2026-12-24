@@ -1,13 +1,24 @@
 import SwiftUI
 import RoomPlan
+import AVFoundation
 
 struct ContentView: View {
     @StateObject private var store = ScanStore()
     @State private var showingScanner = false
     @State private var alertMessage: String?
 
-    private var lidarSupported: Bool {
-        RoomCaptureSession.isSupported
+    private func startScan() {
+        Task {
+            guard await AVCaptureDevice.requestAccess(for: .video) else {
+                alertMessage = "Permita o acesso à câmera nos Ajustes do iPhone para usar o LiDAR."
+                return
+            }
+            if RoomCaptureSession.isSupported {
+                showingScanner = true
+            } else {
+                alertMessage = "O RoomPlan requer um aparelho com LiDAR."
+            }
+        }
     }
 
     var body: some View {
@@ -15,43 +26,33 @@ struct ContentView: View {
             List {
                 // Scan trigger section
                 Section {
-                    if lidarSupported {
-                        Button {
-                            showingScanner = true
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "camera.metering.matrix")
-                                    .font(.title2)
-                                    .foregroundColor(.white)
-                                    .frame(width: 44, height: 44)
-                                    .background(Color.blue)
-                                    .cornerRadius(10)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Novo Scan LiDAR + Fotos")
-                                        .font(.headline)
-                                    Text("Mapeia paredes, moveis e tira fotos reais")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
+                    Button(action: startScan) {
+                        HStack(spacing: 12) {
+                            Image(systemName: "camera.metering.matrix")
+                                .font(.title2)
+                                .foregroundColor(.white)
+                                .frame(width: 44, height: 44)
+                                .background(Color.blue)
+                                .cornerRadius(10)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Escanear em 3D")
+                                    .font(.headline)
+                                Text("Malha LiDAR, fotos e planta com medidas")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
                             }
-                            .padding(.vertical, 6)
                         }
-                    } else {
-                        Label(
-                            "Este aparelho nao possui sensor LiDAR (necessario iPhone Pro 12 ou superior).",
-                            systemImage: "exclamationmark.triangle.fill"
-                        )
-                        .foregroundColor(.orange)
-                        .font(.subheadline)
+                        .padding(.vertical, 6)
                     }
+
                 } footer: {
-                    Text("Tudo fica salvo direto no seu iPhone (3D .usdz, planta .json com medidas e fotos) — acessivel tambem pelo app Arquivos.")
+                    Text("Escaneie um cômodo por vez. Para registrar as cores da malha, mantenha a captura automática de fotos ligada.")
                 }
 
                 // Saved scans section
-                Section("Comodos da Casa (\(store.scans.count))") {
+                Section("Cômodos da casa (\(store.scans.count))") {
                     if store.scans.isEmpty {
-                        Text("Nenhum comodo escaneado ainda. Toque em 'Novo Scan LiDAR + Fotos' acima.")
+                        Text("Toque em Escanear em 3D para começar.")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                     } else {
@@ -68,7 +69,7 @@ struct ContentView: View {
                             }
                         }
                         .onDelete { offsets in
-                            for index in offsets {
+                            for index in offsets.reversed() {
                                 store.delete(scan: store.scans[index])
                             }
                         }
@@ -77,12 +78,8 @@ struct ContentView: View {
             }
             .navigationTitle("House LiDAR 3D")
             .fullScreenCover(isPresented: $showingScanner) {
-                RoomScannerSheet { capturedRoom, name, photos in
-                    do {
-                        _ = try store.save(capturedRoom: capturedRoom, name: name, photos: photos)
-                    } catch {
-                        alertMessage = "Erro ao salvar escaneamento: \(error.localizedDescription)"
-                    }
+                RoomScannerSheet { room, name, photos, mesh in
+                    try await store.save(capturedRoom: room, name: name, photos: photos, mesh: mesh)
                 }
             }
             .alert("Aviso", isPresented: Binding(

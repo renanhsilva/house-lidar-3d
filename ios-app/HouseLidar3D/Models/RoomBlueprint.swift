@@ -154,6 +154,14 @@ final class ScanStore: ObservableObject {
         folderURL(for: scan).appendingPathComponent("modelo3d.usdz")
     }
 
+    func meshURL(for scan: SavedScan) -> URL {
+        folderURL(for: scan).appendingPathComponent("lidar.ply")
+    }
+
+    func pdfURL(for scan: SavedScan) -> URL {
+        folderURL(for: scan).appendingPathComponent("planta.pdf")
+    }
+
     func jsonURL(for scan: SavedScan) -> URL {
         folderURL(for: scan).appendingPathComponent("planta.json")
     }
@@ -175,7 +183,7 @@ final class ScanStore: ObservableObject {
         return try? JSONDecoder().decode(RoomBlueprint.self, from: data)
     }
 
-    func save(capturedRoom: CapturedRoom, name: String, photos: [CapturedPhotoDraft]) throws -> SavedScan {
+    func save(capturedRoom: CapturedRoom, name: String, photos: [CapturedPhotoDraft], mesh: LidarMesh?) async throws {
         let id = UUID().uuidString
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "Comodo \(scans.count + 1)"
@@ -193,6 +201,15 @@ final class ScanStore: ObservableObject {
         let scanDir = folderURL(for: scan)
         let photosDir = photosFolderURL(for: scan)
         try fileManager.createDirectory(at: photosDir, withIntermediateDirectories: true)
+
+        var committed = false
+        defer {
+            if !committed { try? fileManager.removeItem(at: scanDir) }
+        }
+        let output = meshURL(for: scan)
+        try await Task.detached(priority: .userInitiated) {
+            try mesh?.export(to: output)
+        }.value
 
         // 1. Export USDZ (native Apple 3D model)
         try capturedRoom.export(to: usdzURL(for: scan), exportOptions: .parametric)
@@ -224,9 +241,11 @@ final class ScanStore: ObservableObject {
         let jsonData = try encoder.encode(blueprint)
         try jsonData.write(to: jsonURL(for: scan), options: .atomic)
 
-        scans.insert(scan, at: 0)
-        persistIndex()
-        return scan
+        try FloorPlanPDF.write(blueprint, to: pdfURL(for: scan))
+        let updated = [scan] + scans
+        try JSONEncoder().encode(updated).write(to: indexURL, options: .atomic)
+        scans = updated
+        committed = true
     }
 
     func delete(scan: SavedScan) {

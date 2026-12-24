@@ -10,6 +10,15 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
     var hasStopped = false
     private let ciContext = CIContext()
     private var lastHandledTrigger = 0
+    private var samples: [ColorSample] = []
+
+    func finish(_ view: RoomCaptureView) {
+        hasStopped = true
+        let anchors = view.captureSession.arSession.currentFrame?.anchors.compactMap { $0 as? ARMeshAnchor } ?? []
+        let mesh = LidarMesh(anchors: anchors, samples: samples)
+        DispatchQueue.main.async { self.parent.onMesh(mesh) }
+        view.captureSession.stop()
+    }
 
     init(parent: RoomCaptureRepresentable) {
         self.parent = parent
@@ -30,7 +39,7 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
     }
 
     private func snapCurrentARFrame() {
-        guard let frame = captureView?.captureSession.arSession.currentFrame else { return }
+        guard samples.count < 40, let frame = captureView?.captureSession.arSession.currentFrame else { return }
         let pixelBuffer = frame.capturedImage
         let transform = RoomBlueprint.flattenMatrix(frame.camera.transform)
 
@@ -42,6 +51,7 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
         let uiImage = UIImage(cgImage: cgImage, scale: 1.0, orientation: .right)
         guard let jpegData = uiImage.jpegData(compressionQuality: 0.78) else { return }
 
+        if let sample = ColorSample(frame: frame) { samples.append(sample) }
         let draft = CapturedPhotoDraft(
             jpegData: jpegData,
             cameraTransform: transform,
@@ -76,6 +86,7 @@ final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptu
 struct RoomCaptureRepresentable: UIViewRepresentable {
     @Binding var isScanning: Bool
     @Binding var photoTrigger: Int
+    var onMesh: (LidarMesh) -> Void
     var onPhotoCaptured: (CapturedPhotoDraft) -> Void
     var onFinished: (CapturedRoom) -> Void
     var onError: (String) -> Void
@@ -85,7 +96,20 @@ struct RoomCaptureRepresentable: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> RoomCaptureView {
-        let view = RoomCaptureView(frame: .zero)
+        let view: RoomCaptureView
+        if #available(iOS 17.0, *), ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            let session = ARSession()
+            let tracking = ARWorldTrackingConfiguration()
+            tracking.sceneReconstruction = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
+                ? .meshWithClassification : .mesh
+            if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+                tracking.frameSemantics.insert(.sceneDepth)
+            }
+            session.run(tracking)
+            view = RoomCaptureView(frame: .zero, arSession: session)
+        } else {
+            view = RoomCaptureView(frame: .zero)
+        }
         view.captureSession.delegate = context.coordinator
         view.delegate = context.coordinator
         context.coordinator.captureView = view
@@ -99,8 +123,7 @@ struct RoomCaptureRepresentable: UIViewRepresentable {
         context.coordinator.handlePhotoTrigger(photoTrigger)
 
         if !isScanning && !context.coordinator.hasStopped {
-            context.coordinator.hasStopped = true
-            uiView.captureSession.stop()
+            context.coordinator.finish(uiView)
         }
     }
 }
@@ -109,6 +132,8 @@ struct RoomScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var isScanning = true
     @State private var isProcessing = false
+    @State private var mesh: LidarMesh?
+    @State private var saving = false
     @State private var capturedRoom: CapturedRoom?
     @State private var capturedPhotos: [CapturedPhotoDraft] = []
     @State private var autoPhotoEnabled = true
@@ -116,9 +141,9 @@ struct RoomScannerSheet: View {
     @State private var roomName = ""
     @State private var errorMessage: String?
 
-    private let autoPhotoTimer = Timer.publish(every: 3.5, on: .main, in: .common).autoconnect()
+    private let autoPhotoTimer = Timer.publish(every: 1.8, on: .main, in: .common).autoconnect()
 
-    var onSave: (CapturedRoom, String, [CapturedPhotoDraft]) -> Void
+    var onSave: (CapturedRoom, String, [CapturedPhotoDraft], LidarMesh?) async throws -> Void
 
     var body: some View {
         NavigationStack {
@@ -126,6 +151,7 @@ struct RoomScannerSheet: View {
                 RoomCaptureRepresentable(
                     isScanning: $isScanning,
                     photoTrigger: $photoTrigger,
+                    onMesh: { mesh = $0 },
                     onPhotoCaptured: { draft in
                         // Cap at 40 photos per room to keep storage lightweight
                         if capturedPhotos.count < 40 {
@@ -143,7 +169,7 @@ struct RoomScannerSheet: View {
                 )
                 .ignoresSafeArea()
                 .onReceive(autoPhotoTimer) { _ in
-                    if isScanning && autoPhotoEnabled && !isProcessing {
+                    if isScanning && autoPhotoEnabled && !isProcessing && capturedPhotos.count < 40 {
                         photoTrigger += 1
                     }
                 }
@@ -192,11 +218,11 @@ struct RoomScannerSheet: View {
                             .padding()
                     }
 
-                    if isProcessing {
+                    if isProcessing || saving {
                         HStack(spacing: 12) {
                             ProgressView()
                                 .tint(.white)
-                            Text("Processando planta 3D e moveis...")
+                            Text(saving ? "Salvando malha e planta…" : "Processando cômodo…")
                                 .foregroundColor(.white)
                                 .fontWeight(.semibold)
                         }
@@ -206,7 +232,7 @@ struct RoomScannerSheet: View {
                         .padding(.bottom, 30)
                     } else if let room = capturedRoom {
                         VStack(spacing: 12) {
-                            Text("Escaneamento concluido!")
+                            Text(mesh?.anchors.isEmpty == false ? "Malha LiDAR e planta capturadas" : "Planta capturada sem malha")
                                 .font(.headline)
                                 .foregroundColor(.white)
                             Text("\(room.walls.count) paredes • \(room.objects.count) moveis • \(capturedPhotos.count) fotos")
@@ -218,8 +244,17 @@ struct RoomScannerSheet: View {
                                 .padding(.horizontal)
 
                             Button {
-                                onSave(room, roomName, capturedPhotos)
-                                dismiss()
+                                saving = true
+                                errorMessage = nil
+                                Task {
+                                    do {
+                                        try await onSave(room, roomName, capturedPhotos, mesh)
+                                        dismiss()
+                                    } catch {
+                                        saving = false
+                                        errorMessage = error.localizedDescription
+                                    }
+                                }
                             } label: {
                                 Label("Salvar Comodo 3D", systemImage: "checkmark.circle.fill")
                                     .font(.headline)
@@ -237,7 +272,7 @@ struct RoomScannerSheet: View {
                         .padding()
                     } else {
                         VStack(spacing: 10) {
-                            Text("Aponte devagar para paredes, cantos e moveis")
+                            Text("Passe devagar pelas paredes, piso, teto e móveis")
                                 .font(.caption)
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 14)
@@ -257,6 +292,8 @@ struct RoomScannerSheet: View {
                                         .foregroundColor(.white)
                                         .cornerRadius(30)
                                 }
+
+                                .disabled(capturedPhotos.count >= 40)
 
                                 Button {
                                     isProcessing = true
@@ -283,6 +320,7 @@ struct RoomScannerSheet: View {
                         dismiss()
                     }
                     .foregroundColor(.white)
+                    .disabled(saving)
                 }
             }
         }

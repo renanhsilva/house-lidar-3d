@@ -23,7 +23,7 @@ jobs:
           xcodebuild -version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
 
       - name: Generate Xcode project
         working-directory: ios-app
@@ -49,6 +49,12 @@ jobs:
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/HouseLidar3D.app Payload/
+          plist=Payload/HouseLidar3D.app/Info.plist
+          camera_usage=$(plutil -extract NSCameraUsageDescription raw -expect string -o - "$plist")
+          if [[ -z "${camera_usage//[[:space:]]/}" ]]; then
+            echo "::error::Missing camera usage description in the packaged app"
+            exit 1
+          fi
           zip -r ../HouseLidar3D.ipa Payload
           ls -lh ../HouseLidar3D.ipa
 
