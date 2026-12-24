@@ -1,13 +1,52 @@
 import SwiftUI
 import RoomPlan
 
+@objc(RoomCaptureCoordinator)
+final class RoomCaptureCoordinator: NSObject, RoomCaptureViewDelegate, RoomCaptureSessionDelegate {
+    var parent: RoomCaptureRepresentable
+    weak var captureView: RoomCaptureView?
+    var hasStopped = false
+
+    init(parent: RoomCaptureRepresentable) {
+        self.parent = parent
+        super.init()
+    }
+
+    // Required because RoomCaptureViewDelegate inherits from NSCoding
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func encode(with coder: NSCoder) {}
+
+    func captureView(shouldPresent roomDataForProcessing: CapturedRoomData, error: Error?) -> Bool {
+        if let error = error {
+            DispatchQueue.main.async {
+                self.parent.onError(error.localizedDescription)
+            }
+            return false
+        }
+        return true
+    }
+
+    func captureView(didPresent processedResult: CapturedRoom, error: Error?) {
+        DispatchQueue.main.async {
+            if let error = error {
+                self.parent.onError(error.localizedDescription)
+            } else {
+                self.parent.onFinished(processedResult)
+            }
+        }
+    }
+}
+
 struct RoomCaptureRepresentable: UIViewRepresentable {
     @Binding var isScanning: Bool
     var onFinished: (CapturedRoom) -> Void
     var onError: (String) -> Void
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
+    func makeCoordinator() -> RoomCaptureCoordinator {
+        RoomCaptureCoordinator(parent: self)
     }
 
     func makeUIView(context: Context) -> RoomCaptureView {
@@ -25,44 +64,6 @@ struct RoomCaptureRepresentable: UIViewRepresentable {
         if !isScanning && !context.coordinator.hasStopped {
             context.coordinator.hasStopped = true
             uiView.captureSession.stop()
-        }
-    }
-
-    final class Coordinator: NSObject, RoomCaptureViewDelegate, RoomCaptureSessionDelegate {
-        var parent: RoomCaptureRepresentable
-        weak var captureView: RoomCaptureView?
-        var hasStopped = false
-
-        init(parent: RoomCaptureRepresentable) {
-            self.parent = parent
-            super.init()
-        }
-
-        // Required because RoomCaptureViewDelegate inherits from NSCoding
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        func encode(with coder: NSCoder) {}
-
-        func captureView(shouldPresent roomDataForProcessing: CapturedRoomData, error: Error?) -> Bool {
-            if let error = error {
-                DispatchQueue.main.async {
-                    self.parent.onError(error.localizedDescription)
-                }
-                return false
-            }
-            return true
-        }
-
-        func captureView(didPresent processedResult: CapturedRoom, error: Error?) {
-            DispatchQueue.main.async {
-                if let error = error {
-                    self.parent.onError(error.localizedDescription)
-                } else {
-                    self.parent.onFinished(processedResult)
-                }
-            }
         }
     }
 }
