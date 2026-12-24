@@ -33,6 +33,6 @@ struct PackageSmoke {
                                  sectionCount: 2, structureMerged: true)
         try JSONEncoder().encode(room).write(to: folder.appendingPathComponent("planta.json"))
         let zip = try ScanPackage.build(folder: folder)
-        print("OUTPUT_ZIP=" + zip.path)
+        try fm.copyItem(at: zip, to: URL(fileURLWithPath: CommandLine.arguments[1]))
     }
 }

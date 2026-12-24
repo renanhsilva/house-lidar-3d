@@ -4,20 +4,14 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
-    inputs:
-      mac:
-        description: macOS runner
-        type: choice
-        options: [macos-15-intel, macos-26]
-        default: macos-15-intel
 
 concurrency:
-  group: build-ios-${{ github.ref }}-${{ inputs.mac || 'macos-15-intel' }}
+  group: build-ios-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-ios:
-    runs-on: ${{ inputs.mac || 'macos-15-intel' }}
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
@@ -69,22 +63,33 @@ jobs:
           zip -r ../HouseLidar3D.ipa Payload
           ls -lh ../HouseLidar3D.ipa
 
-      - name: Upload HouseLidar3D.ipa artifact
+      - name: Compile ZIP test before starting the simulator
+        working-directory: ios-app
+        timeout-minutes: 12
+        run: |
+          xcrun --sdk iphonesimulator swiftc -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            -target "$(uname -m)-apple-ios17.0-simulator" -whole-module-optimization -Onone -j 2 \
+            HouseLidar3D/Models/*.swift Tests/PackageSmoke.swift -o "$RUNNER_TEMP/check-package"
+
+      - name: Start one iPhone simulator
+        timeout-minutes: 12
+        run: |
+          set -eo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for group in json.load(sys.stdin)["devices"].values() for d in group if d["name"].startswith("iPhone")))')
+          xcrun simctl bootstatus "$device" -b
+          echo "TEST_DEVICE=$device" >> "$GITHUB_ENV"
+
+      - name: Verify whole-house ZIP with 81 synthetic photos
+        working-directory: ios-app
+        timeout-minutes: 5
+        run: |
+          xcrun simctl spawn "$TEST_DEVICE" "$RUNNER_TEMP/check-package" "$RUNNER_TEMP/house-test.zip"
+          python3 Tests/check_package.py "$RUNNER_TEMP/house-test.zip"
+
+      - name: Upload verified IPA
         uses: actions/upload-artifact@v4
         with:
           name: HouseLidar3D-ipa
           path: HouseLidar3D.ipa
+          if-no-files-found: error
           retention-days: 30
-
-      - name: Verify whole-house ZIP with 81 photos in the iOS Simulator
-        working-directory: ios-app
-        timeout-minutes: 6
-        run: |
-          set -eo pipefail
-          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for group in json.load(sys.stdin)["devices"].values() for d in group if d["name"].startswith("iPhone")))')
-          xcrun simctl boot "$device"
-          xcrun --sdk iphonesimulator swiftc -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
-            -target "$(uname -m)-apple-ios17.0-simulator" HouseLidar3D/Models/*.swift Tests/PackageSmoke.swift -o "$RUNNER_TEMP/check-package"
-          xcrun simctl bootstatus "$device" -b
-          xcrun simctl spawn "$device" "$RUNNER_TEMP/check-package" | tee "$RUNNER_TEMP/package-test.log"
-          python3 Tests/check_package.py "$(sed -n 's/^OUTPUT_ZIP=//p' "$RUNNER_TEMP/package-test.log")"
